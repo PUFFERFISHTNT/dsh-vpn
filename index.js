@@ -706,7 +706,11 @@ function createManager(config = {}, deps = {}) {
     if (state.busy) return state.busy
     state.busy = (async () => {
       const current = await statusCore()
-      if (current.proxyActive && current.envActive && current.gatePassed) return current
+      // Only a gate-validated veee tunnel short-circuits. An xray tunnel that
+      // was merely self-healed into place (e.g. an orphaned xray still on the
+      // port) must NOT block the veee-first priority — ensureCore will try
+      // veee and fall back to xray (which is already running, so it is cheap).
+      if (current.proxyActive && current.envActive && current.provider === 'veee' && current.gatePassed) return current
       state.manualStop = false
       return ensureCore()
     })()
@@ -734,7 +738,8 @@ function createManager(config = {}, deps = {}) {
   }
 
   async function stop() {
-    if (state.busy) return state.busy
+    // wait for an in-flight ensure/start to settle, then stop for real
+    while (state.busy) await SLEEP(300)
     state.busy = (async () => {
       state.manualStop = true
       if (state.provider === 'veee') await veeeManager.stop()
