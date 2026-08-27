@@ -1,0 +1,7 @@
+{
+  "name": "dsh-vpn",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Host-plane VPN/proxy manager for every agent mode (Veee VPN first with best-line + speed gate, xray/v2rayN fallback): global vpn tool, automatic proxy env for shell children, netcheck + speedtest diagnostics."
+}
