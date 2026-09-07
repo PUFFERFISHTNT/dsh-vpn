@@ -13,5 +13,11 @@
   "engines": {
     "dsh": ">=0.0.1",
     "node": ">=20.0.0"
+  },
+  "dsh": {
+    "runtime": "host",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }
