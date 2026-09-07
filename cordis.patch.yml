@@ -1,0 +1,24 @@
+# dsh-vpn-mac bundle patch layer.
+# Installs the host-plane VPN/proxy manager for every agent mode:
+# Veee VPN (macOS, CDP-driven GUI) first, xray fallback.
+
+- insert:
+    - id: vpn
+      name: 'dsh-vpn-mac'
+      config:
+        # —— Veee (macOS 主通道) ——
+        veeeGuiPath: ''            # 留空自动探测 /Applications/Veee.app
+        veeeCdpPort: 9222          # GUI CDP 调试端口
+        veeeGuiPort: 15236         # GUI 隧道 HTTP 端口
+        veeeUserDataDir: ''        # 留空自动探测 ~/Library/Application Support/veee-desktop
+        veeeMinSpeedKbps: 2048     # 网速门槛（0 = 关闭测速直接采用）
+        veeeStartGui: true         # Veee 未运行时自动拉起 GUI（CDP 模式）
+        # veeeAccount: ''          # 可选：GUI 未登录时自动登录（填入你的 Veee 账号）
+        # veeePassword: ''         # 可选
+        # —— xray (兜底，可选) ——
+        xrayPath: ''               # 留空自动探测 brew/PATH
+        configFile: ''             # 留空用包内占位模板（替换成自己的节点才可用）
+        # —— 全局 ——
+        autoStart: false           # 插件激活时自动 ensure
+        autoRestart: true          # 托管 xray 端口掉线自动重启
+        idleTimeoutMs: 600000      # 闲置 10 分钟自动停用并复原

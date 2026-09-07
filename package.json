@@ -3,5 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Mac-specific host-plane VPN/proxy manager (Veee VPN first with best-line + speed gate, xray fallback): global vpn tool, automatic proxy env for shell children, netcheck + speedtest diagnostics. All paths are configurable; no hardcoded local paths."
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "description": "macOS host-plane VPN/proxy manager for every DSH agent mode (Veee VPN via CDP first with speed gate, xray fallback): global vpn tool, automatic proxy env for shell children, netcheck + speedtest diagnostics. All paths configurable; no hardcoded local paths.",
+  "engines": {
+    "dsh": ">=0.0.1",
+    "node": ">=20.0.0"
+  }
 }

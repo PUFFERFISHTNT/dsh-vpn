@@ -1014,7 +1014,7 @@ function formatSpeedtest(t) {
 // service), the plugin logs the error and loads empty — the harness starts
 // normally with or without this plugin.
 
-const name = 'dsh-vpn'
+const name = 'dsh-vpn-mac'
 const inject = ['tools', 'shellEnv', 'systemPrompt']
 
 // The tool definition, built as a plain registry ToolDefinition (JSON Schema
