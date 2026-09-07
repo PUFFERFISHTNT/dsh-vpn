@@ -1096,7 +1096,7 @@ function makeVpnTool(manager) {
 function apply(ctx, config = {}) {
   const log = (label, err) => {
     try {
-      console.error(`[dsh-vpn] ${label}:`, err && err.message ? err.message : String(err))
+      console.error(`[dsh-vpn-mac] ${label}:`, err && err.message ? err.message : String(err))
     } catch { /* never throw from the logger */ }
   }
 
@@ -1108,63 +1108,69 @@ function apply(ctx, config = {}) {
     return
   }
 
-  try {
-    ctx.provide('vpn', manager)
-  } catch (err) {
-    log('provide vpn service failed', err)
-  }
+  // Registers run inside ctx.effect() (like the verified dsh-undo-savepoint
+  // host plugin) so they execute when the host services are ready; every one
+  // is isolated so a failure only logs and never blocks harness boot.
+  ctx.effect(() => {
+    try {
+      ctx.provide('vpn', manager)
+    } catch (err) {
+      log('provide vpn service failed', err)
+    }
 
-  try {
-    ctx.tools.register(makeVpnTool(manager))
-  } catch (err) {
-    log('register vpn tool failed', err)
-  }
+    try {
+      ctx.tools.register(makeVpnTool(manager))
+    } catch (err) {
+      log('register vpn tool failed', err)
+    }
 
-  try {
-    ctx.shellEnv.register({
-      name: 'dsh-vpn',
-      variables: {
-        DSH_PROXY_URL: { description: 'Active HTTP proxy URL (http://127.0.0.1:<port>) while the VPN proxy is up; empty otherwise.' },
-        DSH_PROXY_SOCKS: { description: 'Active SOCKS5 proxy URL (socks5h://127.0.0.1:<port>) while the VPN proxy is up; empty otherwise.' },
-        DSH_PROXY_ACTIVE: { description: '1 while the VPN proxy answers on the local port, 0 otherwise.' },
-        DSH_PROXY_PROVIDER: { description: 'Active proxy provider ("veee" or "xray") while the proxy is up; empty otherwise.' },
-      },
-      resolve: () => manager.shellFacts(),
-    })
-  } catch (err) {
-    log('shellEnv register failed', err)
-  }
+    try {
+      ctx.shellEnv?.register?.({
+        name: 'dsh-vpn-mac',
+        variables: {
+          DSH_PROXY_URL: { description: 'Active HTTP proxy URL (http://127.0.0.1:<port>) while the VPN proxy is up; empty otherwise.' },
+          DSH_PROXY_SOCKS: { description: 'Active SOCKS5 proxy URL (socks5h://127.0.0.1:<port>) while the VPN proxy is up; empty otherwise.' },
+          DSH_PROXY_ACTIVE: { description: '1 while the VPN proxy answers on the local port, 0 otherwise.' },
+          DSH_PROXY_PROVIDER: { description: 'Active proxy provider ("veee" or "xray") while the proxy is up; empty otherwise.' },
+        },
+        resolve: () => manager.shellFacts(),
+      })
+    } catch (err) {
+      log('shellEnv register failed', err)
+    }
 
-  try {
-    ctx.systemPrompt.section({
-      name: 'vpn-networking',
-      order: 25,
-      text: `Foreign-network access and the VPN proxy (usage-based, on demand only):
+    try {
+      ctx.systemPrompt?.section?.({
+        name: 'vpn-networking',
+        order: 25,
+        text: `Foreign-network access and the VPN proxy (usage-based, on demand only):
 - The proxy is DISABLED by default. If an operation that needs the foreign internet fails or times out (github, google, huggingface, npm/pip registries, raw.githubusercontent.com, gist, etc.), do NOT retry blindly and do NOT get stuck: call the \`vpn\` tool with action \`ensure\`, wait until it reports the proxy active, then retry the operation.
-- \`vpn ensure\` prefers the Veee VPN: it auto-starts Veee if needed, selects Veee's best line, speed-tests the tunnel and uses it only when the speed passes the gate (default 2048 kbps). If Veee is unavailable, not logged in (open the Veee app and log in once to enable full control), or too slow, it falls back to xray/v2rayN.
+- \`vpn ensure\` prefers the Veee VPN (macOS): it auto-starts the Veee GUI over CDP if needed, connects through its Vue component, verifies the tunnel and speed gate (default 2048 kbps), and adopts the tunnel. If Veee is unavailable, not logged in (open the Veee app and log in once), or too slow, it falls back to xray.
 - While the proxy is active, every shell command automatically receives HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY (plus $env:DSH_PROXY_URL / $env:DSH_PROXY_ACTIVE / $env:DSH_PROXY_PROVIDER facts), so git/curl/pip/npm reach foreign sites with no extra flags — after \`ensure\`, plain retries usually just work.
 - The proxy auto-stops and reverts the shell env after ~10 minutes with no proxy traffic, so domestic sites are NOT routed through the VPN: do not call \`ensure\` for domestic/Chinese sites (baidu, taobao, aliyun, npmmirror, etc.) — those work directly; call it only when a foreign-host operation actually fails. If a later foreign operation fails again after an auto-stop, just call \`ensure\` again.
 - Use \`vpn\` action \`netcheck\` to diagnose a specific host (direct vs proxied); \`status\` to inspect the proxy and both providers; \`speedtest\` to re-measure throughput through the active proxy; \`stop\` to turn the active proxy off immediately (external GUI processes keep running; only the env injection stops).`,
-    })
-  } catch (err) {
-    log('prompt section failed', err)
-  }
+      })
+    } catch (err) {
+      log('prompt section failed', err)
+    }
 
-  try {
-    const timer = ctx.get('timer')
-    let timerDisposer = null
-    if (timer) timerDisposer = timer.interval(() => manager.tick(), manager.monitorIntervalMs)
-    ctx.effect(() => () => {
-      if (timerDisposer) {
-        try { timerDisposer() } catch { /* noop */ }
+    try {
+      const timer = ctx.get('timer')
+      let timerDisposer = null
+      if (timer) timerDisposer = timer.interval(() => manager.tick(), manager.monitorIntervalMs)
+      if (manager.autoStart) void manager.ensure().catch((err) => log('autoStart ensure failed', err))
+      return () => {
+        if (timerDisposer) {
+          try { timerDisposer() } catch { /* noop */ }
+        }
+        try { manager.dispose() } catch { /* noop */ }
       }
+    } catch (err) {
+      log('timer/monitor setup failed', err)
       try { manager.dispose() } catch { /* noop */ }
-    })
-  } catch (err) {
-    log('timer/monitor setup failed', err)
-  }
-
-  if (manager.autoStart) void manager.ensure().catch((err) => log('autoStart ensure failed', err))
+      return undefined
+    }
+  })
 }
 
 // createManager/makeVpnTool/countProxyConnections are exported for standalone
