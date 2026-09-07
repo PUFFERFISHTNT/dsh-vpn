@@ -1,0 +1,7 @@
+{
+  "name": "dsh-vpn-mac",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Mac-specific host-plane VPN/proxy manager (Veee VPN first with best-line + speed gate, xray fallback): global vpn tool, automatic proxy env for shell children, netcheck + speedtest diagnostics. All paths are configurable; no hardcoded local paths."
+}
