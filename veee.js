@@ -205,7 +205,7 @@ function speedTest(proxyPort, url, { bytes = 2000000, timeoutMs = 12000 } = {}) 
         })
         tunnel.on('error', (err) => finish({ ok: received > 50000, bytes: received, ms: Date.now() - startedAt, kbps: Date.now() - startedAt > 0 ? Math.round((received * 8) / (Date.now() - startedAt)) : 0, error: err.message }))
       })
-      tunnel.once('timeout', () => finish({ ok: received > 50000, bytes: received, ms: Date.now() - startedAt, kbps: startedAt && Date.now() - startedAt > 0 ? Math.round((received * 8) / (Date.now() - startedAt)) : 0, error: 'tunnel timeout', partial: true }))
+      tunnel.once('timeout', () => finish({ ok: received > 0, bytes: received, ms: Date.now() - startedAt, kbps: startedAt && Date.now() - startedAt > 0 ? Math.round((received * 8) / (Date.now() - startedAt)) : 0, error: 'tunnel timeout', partial: true }))
     })
     connectReq.once('timeout', () => { connectReq.destroy(); finish({ ok: false, bytes: 0, ms: 0, kbps: 0, error: 'connect timeout' }) })
     connectReq.once('error', (err) => finish({ ok: false, bytes: 0, ms: 0, kbps: 0, error: err.code || err.message }))
@@ -213,7 +213,7 @@ function speedTest(proxyPort, url, { bytes = 2000000, timeoutMs = 12000 } = {}) 
     // hard cap so a hung tunnel can never block ensure() forever
     setTimeout(() => {
       const ms = startedAt ? Date.now() - startedAt : 0
-      finish({ ok: received > 50000, bytes: received, ms, kbps: ms > 0 ? Math.round((received * 8) / ms) : 0, error: 'hard timeout', partial: true })
+      finish({ ok: received > 0, bytes: received, ms, kbps: ms > 0 ? Math.round((received * 8) / ms) : 0, error: 'hard timeout', partial: true })
     }, timeoutMs + 8000)
   })
 }

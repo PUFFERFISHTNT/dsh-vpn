@@ -227,7 +227,7 @@ function createManager(config = {}, deps = {}) {
     veeeMinSpeedKbps: Number(config.veeeMinSpeedKbps) >= 0 ? Number(config.veeeMinSpeedKbps) : 2048,
     veeeSpeedTestUrl: String(config.veeeSpeedTestUrl || 'https://speed.cloudflare.com/__down?bytes=2000000'),
     veeeSpeedTestBytes: Number(config.veeeSpeedTestBytes) > 0 ? Number(config.veeeSpeedTestBytes) : 2000000,
-    veeeSpeedTestTimeoutMs: Math.max(5000, Number(config.veeeSpeedTestTimeoutMs) || 12000),
+    veeeSpeedTestTimeoutMs: Math.max(5000, Number(config.veeeSpeedTestTimeoutMs) || 20000),
   }
   const countConnections = deps.countConnections || countProxyConnections
   const clashManager = createClashManager(config)
@@ -608,11 +608,11 @@ function formatNetcheck(n) {
 
 function formatSpeedtest(t) {
   const lines = [`speedtest ${t.url || ''}`]
-  if (t.error) {
+  if (t.error && !t.partial && !t.ok) {
     lines.push(`  error: ${t.error}`)
     return lines.join('\n')
   }
-  lines.push(`  via ${t.provider || 'proxy'} (port ${t.port}): ${t.ok ? `${t.kbps} kbps (${(t.bytes / 1024 / 1024).toFixed(2)} MB in ${(t.ms / 1000).toFixed(1)}s)` : 'failed'}`)
+  lines.push(`  via ${t.provider || 'proxy'} (port ${t.port}): ${t.ok ? `${t.kbps} kbps (${(t.bytes / 1024 / 1024).toFixed(2)} MB in ${(t.ms / 1000).toFixed(1)}s)` : 'failed'}${t.partial ? ' [partial — node may be slow]' : ''}${t.error ? ` (${t.error})` : ''}`)
   if (t.pass !== undefined) lines.push(`  speed gate: ${t.pass ? 'pass' : `fail (min ${t.minKbps} kbps)`}`)
   return lines.join('\n')
 }
