@@ -18,7 +18,7 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
 | 自动拉起 | `open -a` | `spawn` exe（detached） |
 | 混合端口 | 核心 `GET /configs` 动态读取（默认 7897） | 同左 |
 | 节点切换/测延迟 | mihomo controller API（`/proxies`、`/delay`、`PUT`） | 同左 |
-| Veee 通道 | ✅ GUI/CDP 模式 | ❌（Veee 为 macOS 专用） |
+| Veee 通道 | GUI/CDP 模式（mac 版无独立核心） | ✅ auto 模式（`libs\win\Veee.exe` 独立核心）+ GUI 模式 |
 
 ## 工作原理
 
@@ -40,9 +40,13 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
    - `vpn nodes` — 列出所有池子及节点（名称/协议/识别出的国家）
    - 典型场景：ChatGPT/Gemini/Claude → 美国节点；GitHub/Google → 任意；
      国内网站 → 不启用 VPN
-4. **Veee 通道（macOS 次通道 = gui/CDP）**：
-   - 自动探测 `/Applications/Veee.app`，GUI 未运行则 CDP 拉起
-   - 点连接 → CDP 调用 Vue 主组件 `changeStatus()`，验证隧道 + 网速门槛
+4. **Veee 通道（跨平台次通道）**：
+   - **Windows**：优先 auto 模式——Veee 带独立代理核心
+     （`resources\libs\win\Veee.exe`），插件直接驱动核心走加密协议，
+     选最佳线路 + 网速门槛；GUI 未运行也能独立工作
+   - **macOS**：Veee 包内无 Windows 式独立核心（只有 `libs/ios/Veee`），
+     自动退化为 GUI/CDP 模式——CDP 拉起 GUI、调用 Vue 组件
+     `changeStatus()` 连接后收养隧道
    - 仅当 Clash Verge 不可用时启用
 5. **代理环境变量注入**：代理活动时给宿主进程设
    `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY`（含小写），所有 shell 子进程
@@ -96,7 +100,7 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
         clashDelayTimeoutMs: 3000
         clashMaxNodeTries: 20
         clashStartTimeoutMs: 30000
-        # —— Veee (macOS 次通道) ——
+        # —— Veee (跨平台次通道) ——
         veeeGuiPath: ''            # 留空自动探测 /Applications/Veee.app
         veeeCdpPort: 9222
         veeeGuiPort: 15236
@@ -115,8 +119,9 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
   macOS 走 UNIX socket；Windows 走 TCP 9097 + secret（verge.yaml 自动读取）。
   若自动探测失败，用 `clashSocketPath` / `clashControllerPort` /
   `clashControllerSecret` 显式配置。
-- macOS 上 Veee 的独立代理核心协议与 Windows 不同，auto（独立隧道）模式
-  不可用；插件自动使用 GUI/CDP 模式，**Veee GUI 需要已登录过一次**。
+- Veee 是跨平台应用：Windows 版带独立代理核心（auto 模式，插件直接驱动）；
+  macOS 版无独立核心，插件自动使用 GUI/CDP 模式，**macOS 上 Veee GUI 需要
+  已登录过一次**。
 - 若 Veee 更新改变了 Vue 组件结构（`changeStatus` 找不到），插件会回退尝试
   `.logo` 点击；两者都失败时报错，不会崩溃。
 

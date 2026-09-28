@@ -1,6 +1,6 @@
 # dsh-vpn bundle patch layer.
 # Installs the host-plane VPN/proxy manager for every agent mode:
-# Clash Verge (macOS + Windows) first, Veee VPN (macOS, CDP-driven GUI) second.
+# Clash Verge (macOS + Windows) first, Veee VPN (cross-platform: Windows auto core, macOS GUI/CDP) second.
 # AI 全权决定 VPN 状态：无闲置自动关闭；按需 vpn select 切换节点。
 
 - insert:
@@ -22,7 +22,7 @@
         clashDelayTimeoutMs: 3000  # 节点测延迟超时（ms）
         clashMaxNodeTries: 20      # 最多测几个候选节点
         clashStartTimeoutMs: 30000 # 拉起 App 后等待核心就绪的最长时间
-        # —— Veee (macOS 次通道) ——
+        # —— Veee (跨平台次通道) ——
         veeeGuiPath: ''            # 留空自动探测 /Applications/Veee.app
         veeeCdpPort: 9222          # GUI CDP 调试端口
         veeeGuiPort: 15236         # GUI 隧道 HTTP 端口
