@@ -1,4 +1,4 @@
-// dsh-vpn-mac · veee provider — Veee VPN (Electron app) integration for macOS
+// dsh-vpn · veee provider — Veee VPN (Electron app) integration for macOS
 // (Windows kept for reference). Zero third-party deps: node builtins only.
 //
 // Two operation modes:

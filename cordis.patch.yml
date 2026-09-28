@@ -1,20 +1,26 @@
-# dsh-vpn-mac bundle patch layer.
+# dsh-vpn bundle patch layer.
 # Installs the host-plane VPN/proxy manager for every agent mode:
-# Clash Verge (macOS) first, Veee VPN (macOS, CDP-driven GUI) second, xray fallback.
+# Clash Verge (macOS + Windows) first, Veee VPN (macOS, CDP-driven GUI) second.
+# AI 全权决定 VPN 状态：无闲置自动关闭；按需 vpn select 切换节点。
 
 - insert:
     - id: vpn
-      name: 'dsh-vpn-mac'
+      name: 'dsh-vpn'
       config:
-        # —— Clash Verge (macOS 主通道) ——
-        clashAppPath: ''           # 留空自动探测 /Applications/Clash Verge.app / Clash Verge Rev.app
-        clashSocketPath: ''        # 留空自动探测 /var/run/clash-verge-service/users/<uid>/verge-mihomo.sock
-        clashPort: 0               # 0 = 从核心 /configs 读取 mixed-port（默认 7897）
-        clashStartApp: true        # 核心未运行时自动拉起 Clash Verge
+        # —— Clash Verge (主通道，macOS + Windows) ——
+        clashAppPath: ''           # 留空自动探测（macOS: /Applications/Clash Verge.app；Windows: %LOCALAPPDATA%\Programs\clash-verge\Clash Verge.exe）
+        clashSocketPath: ''        # macOS 控制器 socket（留空自动探测 /var/run/clash-verge-service/users/<uid>/verge-mihomo.sock）
+        clashControllerHost: ''    # Windows 控制器地址（默认 127.0.0.1）
+        clashControllerPort: 0     # Windows 控制器端口（默认 9097，留空自动从 verge.yaml 读取）
+        clashControllerSecret: ''  # Windows 控制器 secret（留空自动从 verge.yaml 读取）
+        clashPort: 0               # 0 = 从核心 /configs 读取 mixed-port（macOS 默认 7897）
+        clashStartApp: true        # 核心未运行时自动拉起 Clash Verge（macOS: open -a；Windows: spawn exe）
         clashAutoSelectNode: true  # 隧道不通时自动测延迟并切换到健康节点
+        clashPreferTypes: ['Vless']   # 自动选择只考虑这些协议（默认 vless）
+        clashBanTypes: ['Shadowsocks'] # 绝不选择的协议（默认 ss）
         clashDelayTestUrl: 'https://www.gstatic.com/generate_204'
         clashDelayTimeoutMs: 3000  # 节点测延迟超时（ms）
-        clashMaxNodeTries: 6       # 最多测几个候选节点
+        clashMaxNodeTries: 20      # 最多测几个候选节点
         clashStartTimeoutMs: 30000 # 拉起 App 后等待核心就绪的最长时间
         # —— Veee (macOS 次通道) ——
         veeeGuiPath: ''            # 留空自动探测 /Applications/Veee.app
@@ -25,10 +31,6 @@
         veeeStartGui: true         # Veee 未运行时自动拉起 GUI（CDP 模式）
         # veeeAccount: ''          # 可选：GUI 未登录时自动登录（填入你的 Veee 账号）
         # veeePassword: ''         # 可选
-        # —— xray (兜底，可选) ——
-        xrayPath: ''               # 留空自动探测 brew/PATH
-        configFile: ''             # 留空用包内占位模板（替换成自己的节点才可用）
         # —— 全局 ——
         autoStart: false           # 插件激活时自动 ensure
-        autoRestart: true          # 托管 xray 端口掉线自动重启
-        idleTimeoutMs: 600000      # 闲置 10 分钟自动停用并复原
+        # idleTimeoutMs: 600000    # 可选：闲置自动停用（默认 0 = 关闭，VPN 状态由 AI 决定）

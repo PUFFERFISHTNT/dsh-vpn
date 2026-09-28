@@ -1,6 +1,6 @@
 {
-  "name": "dsh-vpn-mac",
-  "version": "0.1.0",
+  "name": "dsh-vpn",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "index.js",
@@ -9,7 +9,7 @@
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
-  "description": "macOS host-plane VPN/proxy manager for every DSH agent mode (Veee VPN via CDP first with speed gate, xray fallback): global vpn tool, automatic proxy env for shell children, netcheck + speedtest diagnostics. All paths configurable; no hardcoded local paths.",
+  "description": "Cross-platform (macOS + Windows) host-plane VPN/proxy manager for every DSH agent mode: Clash Verge (adopt-style, smart country-based node switching) first, Veee VPN second. Global vpn tool (status/ensure/select/nodes/netcheck/speedtest), automatic proxy env for shell children, AI-controlled proxy state (no idle auto-stop). All paths configurable; no hardcoded local paths.",
   "engines": {
     "dsh": ">=0.0.1",
     "node": ">=20.0.0"

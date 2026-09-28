@@ -1,4 +1,4 @@
-// dsh-vpn-mac · veee-gui — CDP driver for the Veee Electron GUI.
+// dsh-vpn · veee-gui — CDP driver for the Veee Electron GUI.
 // Used by veee.js to (re)start the GUI with --remote-debugging-port, log in
 // with the configured account, click the connect button, and read the live
 // session (localStorage token) that the app keeps in memory. Zero third-party
