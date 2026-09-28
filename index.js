@@ -13,7 +13,15 @@
 //  - a global prompt section telling agents to call `vpn` on network failures.
 //
 // Providers (priority order):
-//  1. "veee" — the Veee VPN app (default install D:\Veee). Two modes:
+//  1. "clash" — Clash Verge (Rev) on macOS (default /Applications/Clash
+//     Verge.app). Adopt-style: the verge-mihomo core runs as a root service
+//     and is driven over its external-controller UNIX socket
+//     (/var/run/clash-verge-service/users/<uid>/verge-mihomo.sock); the
+//     plugin reads the mixed port from GET /configs, probes the tunnel, and
+//     when the selected node is dead it delay-tests the app's own nodes and
+//     selects a healthy one through the controller API. The app is launched
+//     if it is not running; it is never killed.
+//  2. "veee" — the Veee VPN app. Two modes:
 //     - auto: full control — reads the logged-in Veee session, picks the BEST
 //       line through the Veee API, drives the proxy core over its encrypted
 //       protocol, speed-tests and keeps the tunnel only when it passes the
@@ -21,7 +29,7 @@
 //     - gui: adopt the Veee GUI's live tunnel on 127.0.0.1:15236 when no valid
 //       session is available (the GUI must be connected).
 //     Falls back to xray when Veee is unavailable, unlogged, or too slow.
-//  2. "xray" — the previous behavior: "external" (v2rayN GUI already listening
+//  3. "xray" — the previous behavior: "external" (v2rayN GUI already listening
 //     on the proxy port, adopted as-is, never killed) or "managed" (the plugin
 //     spawns xray.exe with the resolved config).
 //
@@ -38,6 +46,13 @@
 //    proxy on only while foreign access is actually in use, so domestic sites
 //    are never routed through the VPN for long.
 //  - noProxy: NO_PROXY value while active
+//  - clashEnabled: use the Clash Verge provider (default true)
+//  - clashAppPath / clashSocketPath / clashPort: Clash Verge detection
+//  - clashStartApp: launch Clash Verge when its core is down (default true)
+//  - clashAutoSelectNode: pick a healthy node via the controller when the
+//    tunnel probe fails (default true)
+//  - clashDelayTestUrl / clashDelayTimeoutMs / clashMaxNodeTries /
+//    clashStartTimeoutMs: node-selection tuning
 //  - veeePath / veeeGuiPath: explicit Veee helper / GUI exe paths
 //  - veeeUserDataDir: Veee Electron userData dir (default %APPDATA%\Veee)
 //  - veeeGuiPort: the GUI helper's HTTP proxy port (default 15236)
@@ -50,10 +65,10 @@
 //  - veeeApiBase: Veee API base (default https://cdn.kisslucky.com:9527)
 //
 // Upgrade safety: this module deliberately imports ONLY Node builtins (plus the
-// sibling ./veee.js provider module, also builtin-only), so a DSH upgrade that
-// changes plugin-package APIs cannot break it. The tool definition is written
-// in the registry's plain ToolDefinition shape and registered through
-// `ctx.tools.register`.
+// sibling ./veee.js and ./clash.js provider modules, also builtin-only), so a
+// DSH upgrade that changes plugin-package APIs cannot break it. The tool
+// definition is written in the registry's plain ToolDefinition shape and
+// registered through `ctx.tools.register`.
 import path from 'node:path'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -62,6 +77,7 @@ import tls from 'node:tls'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createVeeeManager, speedTest as veeeSpeedTest, tcpAlive, runProbe } from './veee.js'
+import { createClashManager } from './clash.js'
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
 const BUNDLED_CONFIG = path.join(PLUGIN_DIR, 'xray-config.json')
@@ -621,10 +637,11 @@ function createManager(config = {}, deps = {}) {
     veeeSpeedTestTimeoutMs: Math.max(5000, Number(config.veeeSpeedTestTimeoutMs) || 12000),
   }
   const countConnections = deps.countConnections || countProxyConnections
+  const clashManager = createClashManager(config)
   const veeeManager = createVeeeManager(config)
   const xrayManager = createXrayManager(config)
   const state = {
-    provider: null, // null | veee | xray
+    provider: null, // null | clash | veee | xray
     activePort: 0,
     portAlive: false,
     envPrior: null,
@@ -659,7 +676,13 @@ function createManager(config = {}, deps = {}) {
   }
 
   async function ensureCore() {
-    // 1. Veee first (best line + speed gate inside the provider).
+    // 1. Clash Verge first (adopt the app's own tunnel + nodes).
+    const c = await clashManager.ensure()
+    if (c.proxyActive && c.port) {
+      activate('clash', c.port, true) // clashManager.ensure() verified the tunnel
+      return statusCore()
+    }
+    // 2. Veee second (best line + speed gate inside the provider).
     if (cfg.veeeEnabled) {
       const v = await veeeManager.ensure()
       if (v.proxyActive && v.port) {
@@ -667,7 +690,7 @@ function createManager(config = {}, deps = {}) {
         return statusCore()
       }
     }
-    // 2. xray fallback.
+    // 3. xray fallback.
     const x = await xrayManager.ensure()
     if (x.proxyActive && x.port) {
       activate('xray', x.port)
@@ -677,6 +700,7 @@ function createManager(config = {}, deps = {}) {
   }
 
   async function statusCore() {
+    const c = await clashManager.status()
     const v = await veeeManager.status()
     const x = await xrayManager.status()
     let alive = false
@@ -688,7 +712,8 @@ function createManager(config = {}, deps = {}) {
     // env injected, so `vpn status` / `ensure` never leave a working proxy
     // uninjected. An explicit `stop` suppresses this until the next ensure.
     if (!state.provider && !state.manualStop) {
-      if (cfg.veeeEnabled && v.proxyActive && v.port) activate('veee', v.port, false) // adopted without a speed-gate check
+      if (c.proxyActive && c.port) activate('clash', c.port, true) // adopted; clash verified the tunnel itself
+      else if (cfg.veeeEnabled && v.proxyActive && v.port) activate('veee', v.port, false) // adopted without a speed-gate check
       else if (x.proxyActive && x.port) activate('xray', x.port)
       if (state.activePort) {
         alive = await tcpAlive(state.activePort, '127.0.0.1', 600)
@@ -706,22 +731,22 @@ function createManager(config = {}, deps = {}) {
     return {
       state: state.provider ? (alive ? 'running' : 'degraded') : 'stopped',
       provider: state.provider,
-      source: state.provider === 'veee' ? v.source : (state.provider === 'xray' ? x.source : null),
+      source: state.provider === 'clash' ? c.source : (state.provider === 'veee' ? v.source : (state.provider === 'xray' ? x.source : null)),
       pid: state.provider === 'xray' ? x.pid : null,
-      port: state.activePort || v.port || x.port,
+      port: state.activePort || c.port || v.port || x.port,
       proxyUrl: state.activePort
         ? `http://127.0.0.1:${state.activePort}`
-        : (v.proxyUrl || x.proxyUrl || null),
+        : (c.proxyUrl || v.proxyUrl || x.proxyUrl || null),
       socksUrl: state.activePort ? `socks5h://127.0.0.1:${state.activePort}` : null,
       proxyActive: alive,
       envActive: state.envPrior !== null,
       gatePassed: state.provider === 'veee' ? state.veeeGatePassed : true,
-      lastError: state.lastError || v.lastError || x.lastError,
+      lastError: state.lastError || c.lastError || v.lastError || x.lastError,
       startedAt: state.startedAt,
       idleSince: state.idleSince,
       probe,
       speedKbps: state.provider === 'veee' ? v.speedKbps : 0,
-      line: state.provider === 'veee' ? v.line : '',
+      line: state.provider === 'clash' ? c.node : (state.provider === 'veee' ? v.line : ''),
       config: {
         xrayPath: x.config?.xrayPath ?? null,
         configFile: x.config?.configFile ?? null,
@@ -730,7 +755,11 @@ function createManager(config = {}, deps = {}) {
         idleTimeoutMs: cfg.idleTimeoutMs,
         veeeMinSpeedKbps: cfg.veeeMinSpeedKbps,
         veeeSpeedTestUrl: cfg.veeeSpeedTestUrl,
+        clashAppPath: c.appPath ?? null,
+        clashSocketPath: c.socketPath ?? null,
+        clashAutoSelectNode: config.clashAutoSelectNode !== false,
       },
+      clash: c,
       veee: v,
       xray: x,
     }
@@ -744,11 +773,12 @@ function createManager(config = {}, deps = {}) {
     if (state.busy) return state.busy
     state.busy = (async () => {
       const current = await statusCore()
-      // Only a gate-validated veee tunnel short-circuits. An xray tunnel that
-      // was merely self-healed into place (e.g. an orphaned xray still on the
-      // port) must NOT block the veee-first priority — ensureCore will try
-      // veee and fall back to xray (which is already running, so it is cheap).
-      if (current.proxyActive && current.envActive && current.provider === 'veee' && current.gatePassed) return current
+      // Only a verified clash tunnel or a gate-validated veee tunnel
+      // short-circuits. An xray tunnel that was merely self-healed into place
+      // (e.g. an orphaned xray still on the port) must NOT block the
+      // clash-first priority — ensureCore will try clash, then veee, and fall
+      // back to xray (which is already running, so it is cheap).
+      if (current.proxyActive && current.envActive && (current.provider === 'clash' || (current.provider === 'veee' && current.gatePassed))) return current
       state.manualStop = false
       return ensureCore()
     })()
@@ -763,6 +793,7 @@ function createManager(config = {}, deps = {}) {
     if (state.busy) return state.busy
     state.busy = (async () => {
       state.manualStop = false
+      await clashManager.stop()
       await veeeManager.stop()
       await xrayManager.stop()
       deactivate()
@@ -780,7 +811,8 @@ function createManager(config = {}, deps = {}) {
     while (state.busy) await SLEEP(300)
     state.busy = (async () => {
       state.manualStop = true
-      if (state.provider === 'veee') await veeeManager.stop()
+      if (state.provider === 'clash') await clashManager.stop()
+      else if (state.provider === 'veee') await veeeManager.stop()
       else if (state.provider === 'xray') await xrayManager.stop()
       deactivate()
       return statusCore()
@@ -793,11 +825,12 @@ function createManager(config = {}, deps = {}) {
   }
 
   async function netcheck(url) {
+    const c = await clashManager.netcheck(url)
     const v = await veeeManager.netcheck(url)
     const x = await xrayManager.netcheck(url)
     const direct = v.direct || x.direct
-    const viaProxy = v.viaProxy || x.viaProxy
-    const port = v.port || x.port
+    const viaProxy = c.viaProxy || v.viaProxy || x.viaProxy
+    const port = c.port || v.port || x.port
     return {
       url: v.url || x.url,
       host: v.host || x.host,
@@ -805,6 +838,7 @@ function createManager(config = {}, deps = {}) {
       direct,
       viaProxy,
       results: [
+        { label: 'clash', port: c.port, viaProxy: c.viaProxy },
         { label: 'veee', port: v.port, viaProxy: v.viaProxy },
         { label: 'xray', port: x.port, viaProxy: x.viaProxy },
       ],
@@ -824,6 +858,11 @@ function createManager(config = {}, deps = {}) {
         minKbps: cfg.veeeMinSpeedKbps,
       }
     }
+    const c = await clashManager.status()
+    if (c.proxyActive && c.port) {
+      const r = await veeeSpeedTest(c.port, cfg.veeeSpeedTestUrl, { bytes: cfg.veeeSpeedTestBytes, timeoutMs: cfg.veeeSpeedTestTimeoutMs })
+      return { port: c.port, provider: 'clash', url: cfg.veeeSpeedTestUrl, ...r, pass: r.ok, minKbps: cfg.veeeMinSpeedKbps }
+    }
     const v = await veeeManager.status()
     if (v.proxyActive && v.port) {
       const r = await veeeSpeedTest(v.port, cfg.veeeSpeedTestUrl, { bytes: cfg.veeeSpeedTestBytes, timeoutMs: cfg.veeeSpeedTestTimeoutMs })
@@ -839,9 +878,11 @@ function createManager(config = {}, deps = {}) {
 
   // Usage-based auto-restore: stop the active provider and clear the injected
   // env after the port has carried no client connections for idleTimeoutMs.
-  // An external GUI (v2rayN / Veee) keeps running; only our child + env stop.
+  // An external GUI (v2rayN / Veee / Clash Verge) keeps running; only our
+  // child + env stop.
   async function autoRestore() {
-    if (state.provider === 'veee') await veeeManager.stop()
+    if (state.provider === 'clash') await clashManager.stop()
+    else if (state.provider === 'veee') await veeeManager.stop()
     else if (state.provider === 'xray') await xrayManager.stop()
     deactivate()
     state.manualStop = true
@@ -890,6 +931,7 @@ function createManager(config = {}, deps = {}) {
   }
 
   function dispose() {
+    clashManager.dispose()
     veeeManager.dispose()
     xrayManager.dispose()
     deactivate()
@@ -925,9 +967,11 @@ function createManager(config = {}, deps = {}) {
 function formatStatus(s) {
   const lines = []
   if (s.state === 'running') {
-    const providerTxt = s.provider === 'veee'
-      ? `Veee${s.source === 'auto' ? ` (自动最佳线路${s.line ? ` "${s.line}"` : ''}${s.speedKbps ? `, ${s.speedKbps} kbps` : ''})` : ' (GUI 隧道)'}`
-      : `xray${s.source === 'managed' ? ' (plugin-managed)' : ' (adopted external, e.g. v2rayN)'}${s.pid ? `, pid ${s.pid}` : ''}`
+    const providerTxt = s.provider === 'clash'
+      ? `Clash Verge (app tunnel${s.line ? `, node "${s.line}"` : ''})`
+      : s.provider === 'veee'
+        ? `Veee${s.source === 'auto' ? ` (自动最佳线路${s.line ? ` "${s.line}"` : ''}${s.speedKbps ? `, ${s.speedKbps} kbps` : ''})` : ' (GUI 隧道)'}`
+        : `xray${s.source === 'managed' ? ' (plugin-managed)' : ' (adopted external, e.g. v2rayN)'}${s.pid ? `, pid ${s.pid}` : ''}`
     lines.push(`VPN: running — provider ${providerTxt}`)
   } else if (s.state === 'starting') {
     lines.push('VPN: starting…')
@@ -940,6 +984,11 @@ function formatStatus(s) {
   lines.push(`shell proxy env injected: ${s.envActive ? 'yes' : 'no'}`)
   if (s.probe && s.probe.results && s.probe.results.length > 0) {
     lines.push(`reachability through proxy: ${s.probe.results.map((r) => `${r.label} ${r.ok ? 'ok' : 'fail'}`).join(', ')}`)
+  }
+  if (s.clash) {
+    const c = s.clash
+    lines.push(`provider clash: installed=${c.available ? 'yes' : 'no'}, core=${c.coreUp ? 'up' : 'down'}, mode=${c.mode || 'rule'}${c.port ? `, port ${c.port}` : ''}${c.node ? `, node "${c.node}"` : ''}${c.group ? ` (via ${c.group})` : ''}${c.delayTestUrl ? `, delayTest ${c.delayTestUrl}` : ''}`)
+    if (c.lastError && !(s.provider === 'clash' && s.lastError === c.lastError)) lines.push(`  clash: ${c.lastError}`)
   }
   if (s.veee) {
     const v = s.veee
@@ -955,6 +1004,8 @@ function formatStatus(s) {
   if (s.config) {
     if (s.config.xrayPath) lines.push(`xray binary: ${s.config.xrayPath}`)
     if (s.config.configFile) lines.push(`config file: ${s.config.configFile}`)
+    if (s.config.clashAppPath) lines.push(`clash app: ${s.config.clashAppPath}`)
+    if (s.config.clashSocketPath) lines.push(`clash controller: ${s.config.clashSocketPath}`)
     if (s.config.veeeMinSpeedKbps > 0 && s.provider === 'veee') {
       lines.push(`veee speed gate: ${s.config.veeeMinSpeedKbps} kbps`)
     }
@@ -971,7 +1022,7 @@ function formatStatus(s) {
     }
   }
   if (!s.proxyActive && s.state !== 'starting') {
-    lines.push('hint: call vpn with action "start" to bring the proxy up (Veee best line first, xray fallback), then retry the failed network operation.')
+    lines.push('hint: call vpn with action "start" to bring the proxy up (Clash Verge first, Veee second, xray fallback), then retry the failed network operation.')
   } else if (s.proxyActive) {
     lines.push('hint: proxy is active — plain retries of git/curl/pip/npm now go through it automatically (env injected).')
   }
@@ -990,7 +1041,7 @@ function formatNetcheck(n) {
   }
   if (!n.direct && n.viaProxy) lines.push('hint: direct is blocked; use the proxy for this host (call vpn ensure).')
   else if (n.direct && !n.viaProxy) lines.push('hint: direct works — no proxy needed for this host.')
-  else if (!n.direct && !n.viaProxy) lines.push('hint: both routes fail — the VPN node itself may be unreachable; check the veee/xray state.')
+  else if (!n.direct && !n.viaProxy) lines.push('hint: both routes fail — the VPN node itself may be unreachable; check the clash/veee/xray state.')
   return lines.join('\n')
 }
 
@@ -1025,7 +1076,7 @@ const inject = ['tools', 'shellEnv', 'systemPrompt']
 function makeVpnTool(manager) {
   return {
     name: 'vpn',
-    description: 'Manage the local VPN/proxy (Veee VPN first, xray/v2rayN fallback) used for foreign-internet access, and diagnose network connectivity. Use it whenever a network operation fails, times out, or hangs — github, google, huggingface, npm/pip registries, raw.githubusercontent.com, gist, etc. — instead of getting stuck or retrying blindly: call vpn with action "ensure" (or "start"), wait until it reports "proxy active", then retry the operation. Provider priority: "ensure" auto-starts Veee VPN (macOS: /Applications/Veee.app, driven via CDP) when needed — it picks Veee\'s best line through the Veee API, speed-tests the tunnel and keeps it only when the measured speed passes the configured gate (default 2048 kbps); when Veee is unavailable, not logged in, or too slow, it falls back to xray (adopts an already-running v2rayN/xray on the local port, or spawns a managed xray with the v2rayN config). Actions: "status" — current state, provider, proxy address, and reachability of google/github; "ensure" — bring the proxy up if it is not already working (Veee best line → xray); "start" — force (re)start, same priority; "stop" — stop the active provider and remove the injected proxy env (external GUI processes such as v2rayN/Veee are left running; only the env injection stops); "netcheck" — compare direct vs proxied reachability of a url (default https://www.google.com/generate_204; pass url to test another host, e.g. https://github.com); "speedtest" — measure download throughput through the active proxy (used by ensure for the Veee speed gate). The proxy is usage-based: it is enabled on demand, and once enabled it auto-stops and reverts the shell env after a period with no proxy traffic (default 10 min), so domestic sites are not routed through the VPN. While the proxy is active, every shell command automatically receives HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY (and $env:DSH_PROXY_URL / $env:DSH_PROXY_ACTIVE / $env:DSH_PROXY_PROVIDER), so git/curl/pip/npm reach foreign sites with no extra flags.',
+    description: 'Manage the local VPN/proxy (Clash Verge first, Veee VPN second, xray/v2rayN fallback) used for foreign-internet access, and diagnose network connectivity. Use it whenever a network operation fails, times out, or hangs — github, google, huggingface, npm/pip registries, raw.githubusercontent.com, gist, etc. — instead of getting stuck or retrying blindly: call vpn with action "ensure" (or "start"), wait until it reports "proxy active", then retry the operation. Provider priority: "ensure" adopts the running Clash Verge app (macOS: /Applications/Clash Verge.app, verge-mihomo core driven over its external-controller UNIX socket) — it reads the mixed port from the core config, verifies the tunnel, and when the selected node is dead it delay-tests the app\'s own nodes and selects a healthy one; if Clash Verge is unavailable it falls back to Veee VPN (best line through the Veee API with a speed gate, default 2048 kbps), then to xray (adopts an already-running v2rayN/xray on the local port, or spawns a managed xray with the v2rayN config). Actions: "status" — current state, provider, proxy address, and reachability of google/github; "ensure" — bring the proxy up if it is not already working (Clash Verge → Veee → xray); "start" — force (re)start, same priority; "stop" — stop the active provider and remove the injected proxy env (external GUI processes such as Clash Verge/v2rayN/Veee are left running; only the env injection stops); "netcheck" — compare direct vs proxied reachability of a url (default https://www.google.com/generate_204; pass url to test another host, e.g. https://github.com); "speedtest" — measure download throughput through the active proxy (used by ensure for the Veee speed gate). The proxy is usage-based: it is enabled on demand, and once enabled it auto-stops and reverts the shell env after a period with no proxy traffic (default 10 min), so domestic sites are not routed through the VPN. While the proxy is active, every shell command automatically receives HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY (and $env:DSH_PROXY_URL / $env:DSH_PROXY_ACTIVE / $env:DSH_PROXY_PROVIDER), so git/curl/pip/npm reach foreign sites with no extra flags.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1131,7 +1182,7 @@ function apply(ctx, config = {}) {
           DSH_PROXY_URL: { description: 'Active HTTP proxy URL (http://127.0.0.1:<port>) while the VPN proxy is up; empty otherwise.' },
           DSH_PROXY_SOCKS: { description: 'Active SOCKS5 proxy URL (socks5h://127.0.0.1:<port>) while the VPN proxy is up; empty otherwise.' },
           DSH_PROXY_ACTIVE: { description: '1 while the VPN proxy answers on the local port, 0 otherwise.' },
-          DSH_PROXY_PROVIDER: { description: 'Active proxy provider ("veee" or "xray") while the proxy is up; empty otherwise.' },
+          DSH_PROXY_PROVIDER: { description: 'Active proxy provider ("clash", "veee" or "xray") while the proxy is up; empty otherwise.' },
         },
         resolve: () => manager.shellFacts(),
       })
@@ -1145,10 +1196,10 @@ function apply(ctx, config = {}) {
         order: 25,
         text: `Foreign-network access and the VPN proxy (usage-based, on demand only):
 - The proxy is DISABLED by default. If an operation that needs the foreign internet fails or times out (github, google, huggingface, npm/pip registries, raw.githubusercontent.com, gist, etc.), do NOT retry blindly and do NOT get stuck: call the \`vpn\` tool with action \`ensure\`, wait until it reports the proxy active, then retry the operation.
-- \`vpn ensure\` prefers the Veee VPN (macOS): it auto-starts the Veee GUI over CDP if needed, connects through its Vue component, verifies the tunnel and speed gate (default 2048 kbps), and adopts the tunnel. If Veee is unavailable, not logged in (open the Veee app and log in once), or too slow, it falls back to xray.
+- \`vpn ensure\` prefers Clash Verge (macOS): it adopts the running Clash Verge app's tunnel (verge-mihomo core driven over its external-controller UNIX socket), verifies the tunnel, and when the selected node is dead it delay-tests the app's own nodes and selects a healthy one automatically. If Clash Verge is unavailable, it falls back to Veee VPN (auto-starts the Veee GUI over CDP if needed, speed gate default 2048 kbps), then to xray.
 - While the proxy is active, every shell command automatically receives HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY (plus $env:DSH_PROXY_URL / $env:DSH_PROXY_ACTIVE / $env:DSH_PROXY_PROVIDER facts), so git/curl/pip/npm reach foreign sites with no extra flags — after \`ensure\`, plain retries usually just work.
 - The proxy auto-stops and reverts the shell env after ~10 minutes with no proxy traffic, so domestic sites are NOT routed through the VPN: do not call \`ensure\` for domestic/Chinese sites (baidu, taobao, aliyun, npmmirror, etc.) — those work directly; call it only when a foreign-host operation actually fails. If a later foreign operation fails again after an auto-stop, just call \`ensure\` again.
-- Use \`vpn\` action \`netcheck\` to diagnose a specific host (direct vs proxied); \`status\` to inspect the proxy and both providers; \`speedtest\` to re-measure throughput through the active proxy; \`stop\` to turn the active proxy off immediately (external GUI processes keep running; only the env injection stops).`,
+- Use \`vpn\` action \`netcheck\` to diagnose a specific host (direct vs proxied); \`status\` to inspect the proxy and all three providers; \`speedtest\` to re-measure throughput through the active proxy; \`stop\` to turn the active proxy off immediately (external GUI processes keep running; only the env injection stops).`,
       })
     } catch (err) {
       log('prompt section failed', err)

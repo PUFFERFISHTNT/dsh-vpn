@@ -1,12 +1,22 @@
 # dsh-vpn-mac bundle patch layer.
 # Installs the host-plane VPN/proxy manager for every agent mode:
-# Veee VPN (macOS, CDP-driven GUI) first, xray fallback.
+# Clash Verge (macOS) first, Veee VPN (macOS, CDP-driven GUI) second, xray fallback.
 
 - insert:
     - id: vpn
       name: 'dsh-vpn-mac'
       config:
-        # —— Veee (macOS 主通道) ——
+        # —— Clash Verge (macOS 主通道) ——
+        clashAppPath: ''           # 留空自动探测 /Applications/Clash Verge.app / Clash Verge Rev.app
+        clashSocketPath: ''        # 留空自动探测 /var/run/clash-verge-service/users/<uid>/verge-mihomo.sock
+        clashPort: 0               # 0 = 从核心 /configs 读取 mixed-port（默认 7897）
+        clashStartApp: true        # 核心未运行时自动拉起 Clash Verge
+        clashAutoSelectNode: true  # 隧道不通时自动测延迟并切换到健康节点
+        clashDelayTestUrl: 'https://www.gstatic.com/generate_204'
+        clashDelayTimeoutMs: 3000  # 节点测延迟超时（ms）
+        clashMaxNodeTries: 6       # 最多测几个候选节点
+        clashStartTimeoutMs: 30000 # 拉起 App 后等待核心就绪的最长时间
+        # —— Veee (macOS 次通道) ——
         veeeGuiPath: ''            # 留空自动探测 /Applications/Veee.app
         veeeCdpPort: 9222          # GUI CDP 调试端口
         veeeGuiPort: 15236         # GUI 隧道 HTTP 端口
