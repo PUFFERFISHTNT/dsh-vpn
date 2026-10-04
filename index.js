@@ -268,20 +268,56 @@ function createManager(config = {}, deps = {}) {
   }
 
   async function ensureCore() {
-    // 1. Clash Verge first (adopt the app's own tunnel + nodes).
-    const c = await clashManager.ensure()
-    if (c.proxyActive && c.port) {
-      activate('clash', c.port, true) // clashManager.ensure() verified the tunnel
+    // Dual-channel race: bring up Clash and Veee together, measure both
+    // through the same speed-test URL, and keep the faster tunnel.
+    const [c, v] = await Promise.all([
+      clashManager.ensure().catch((err) => ({ proxyActive: false, lastError: err.message })),
+      cfg.veeeEnabled
+        ? veeeManager.ensure().catch((err) => ({ proxyActive: false, lastError: err.message }))
+        : Promise.resolve({ proxyActive: false }),
+    ])
+    const candidates = []
+    if (c.proxyActive && c.port) candidates.push({ provider: 'clash', port: c.port })
+    let veeePort = v.proxyActive && v.port ? v.port : 0
+    if (!veeePort) {
+      // A gate-rejected Veee tunnel is still a candidate: the user wants the
+      // faster of the two, not the first one that passes a fixed floor.
+      const vst = await veeeManager.status()
+      if (vst.port && vst.proxyActive) veeePort = vst.port
+      else if (vst.port && (await tlsProbeViaProxy(vst.port, 'www.gstatic.com', 443, 5000))) veeePort = vst.port
+    }
+    if (veeePort) candidates.push({ provider: 'veee', port: veeePort })
+
+    if (candidates.length === 1) {
+      const only = candidates[0]
+      activate(only.provider, only.port, true)
       return statusCore()
     }
-    // 2. Veee second (best line + speed gate inside the provider).
-    if (cfg.veeeEnabled) {
-      const v = await veeeManager.ensure()
-      if (v.proxyActive && v.port) {
-        activate('veee', v.port, true) // veeeManager.ensure() already ran the speed gate
+
+    if (candidates.length >= 2) {
+      const url = cfg.veeeSpeedTestUrl
+      const opts = { bytes: cfg.veeeSpeedTestBytes, timeoutMs: cfg.veeeSpeedTestTimeoutMs }
+      const raced = await Promise.all(candidates.map(async (cand) => {
+        const sp = await veeeSpeedTest(cand.port, url, opts)
+        return { ...cand, kbps: sp.kbps, speedOk: sp.ok, speedError: sp.error }
+      }))
+      const healthy = raced.filter((r) => r.speedOk && r.kbps > 0)
+      if (healthy.length) {
+        healthy.sort((a, b) => b.kbps - a.kbps)
+        const best = healthy[0]
+        try {
+          console.error(`[dsh-vpn] speed race: ${healthy.map((h) => `${h.provider}=${h.kbps}kbps`).join(' vs ')} -> ${best.provider}`)
+        } catch { /* noop */ }
+        activate(best.provider, best.port, true)
         return statusCore()
       }
+      // Both measured stalls, but the tunnels are up: prefer the gate-validated
+      // Veee tunnel, else Clash.
+      const fallback = candidates.find((cand) => cand.provider === 'veee') || candidates[0]
+      activate(fallback.provider, fallback.port, true)
+      return statusCore()
     }
+
     return statusCore()
   }
 
