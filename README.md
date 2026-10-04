@@ -72,6 +72,13 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
 5. **select 只选健康 vless**：自动选节点只测延迟挑健康 vless 节点，
    绝不选 Shadowsocks；`select` 无健康节点可选时报错，换国家再试或
    直接 `stop`。
+6. **绝不修改 Windows 系统代理**：本插件只注入进程环境变量
+   （HTTPS_PROXY 等），不写注册表 `Internet Settings`（ProxyEnable /
+   ProxyServer）。Clash Verge 保持 `enable_system_proxy: false`。
+   若用户浏览器报 `ERR_PROXY_CONNECTION_FAILED`，通常是**其他软件**
+   把系统代理指向了死端口（如某个已停止的本地代理服务）——检查
+   `HKCU\...\Internet Settings` 的 ProxyServer，把 ProxyEnable 设为 0
+   即可恢复直连，与 dsh-vpn 无关。
 
 ## 安装到 DSH
 
