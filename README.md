@@ -54,6 +54,25 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
 6. **AI 控制启停**：默认不启用；`ensure` 按需拉起；**无闲置自动关闭**
    （`idleTimeoutMs` 默认 0）——VPN 状态由 AI 决策，用完显式 `vpn stop`。
 
+## AI 使用纪律（agent 调用 vpn 工具必读）
+
+1. **用完即停**：外网访问完成后，主动 `vpn stop` 清除代理注入与占用；
+   不要让 VPN 在不需要时保持激活。
+2. **坏节点不留占用**：`vpn status` / `vpn netcheck` 显示
+   `reachability ... fail`、或访问/下载持续超时 = 当前节点已坏 →
+   立即 `vpn select`（按国家/节点名）换健康节点；选不到健康节点就
+   `vpn stop`。**绝不允许坏节点一直占用注入环境**。
+3. **国内直连任务不动 VPN**：访问国内资源（hf-mirror、清华 pip 镜像等）
+   不需要代理。大文件下载（如 aria2 直连 hf-mirror）是独立进程、不受
+   VPN 启停影响——但 Clash 核心重启可能短暂干扰本机系统代理设置，
+   下载期间尽量避免 `ensure`/`select` 触发核心重启。
+4. **双通道测速选优**：`ensure` 并行拉起 Clash 与 Veee，对两个隧道用
+   同一 URL 实测吞吐，选快的注入（Veee 未过 2048kbps 门槛但隧道活着
+   也参与对比）。provider 在 clash / veee 之间切换是正常的择优结果。
+5. **select 只选健康 vless**：自动选节点只测延迟挑健康 vless 节点，
+   绝不选 Shadowsocks；`select` 无健康节点可选时报错，换国家再试或
+   直接 `stop`。
+
 ## 安装到 DSH
 
 把本插件放到 DSH 的 vendor 插件目录，例如：
