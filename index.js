@@ -123,6 +123,11 @@ function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
         finish(false)
         return
       }
+      // The CONNECT socket has no error listener of its own: a TLS handshake
+      // failure can emit 'error' before tls.connect attaches its handlers,
+      // which would throw an uncaught exception and kill the host process
+      // (crash 2026-10-04: ECONNRESET on TLSSocket.onConnectEnd). Swallow it.
+      socket.on('error', () => { /* consumed by the tls layer below */ })
       tunnel = tls.connect({ socket, servername: host, timeout: timeoutMs }, () => finish(true))
       tunnel.once('timeout', () => finish(false))
       tunnel.once('error', () => finish(false))
@@ -282,9 +287,13 @@ function createManager(config = {}, deps = {}) {
     if (!veeePort) {
       // A gate-rejected Veee tunnel is still a candidate: the user wants the
       // faster of the two, not the first one that passes a fixed floor.
-      const vst = await veeeManager.status()
-      if (vst.port && vst.proxyActive) veeePort = vst.port
-      else if (vst.port && (await tlsProbeViaProxy(vst.port, 'www.gstatic.com', 443, 5000))) veeePort = vst.port
+      try {
+        const vst = await veeeManager.status()
+        if (vst.port && vst.proxyActive) veeePort = vst.port
+        else if (vst.port && (await tlsProbeViaProxy(vst.port, 'www.gstatic.com', 443, 5000))) veeePort = vst.port
+      } catch (err) {
+        try { console.error(`[dsh-vpn] veee fallback probe failed: ${err.message}`) } catch { /* noop */ }
+      }
     }
     if (veeePort) candidates.push({ provider: 'veee', port: veeePort })
 
