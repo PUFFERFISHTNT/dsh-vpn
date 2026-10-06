@@ -219,6 +219,138 @@ function clearProxyEnv(prior) {
   }
 }
 
+// ── provider-switch network guard ────────────────────────────────────────────
+//
+// Re-pointing the injected proxy env (activate/deactivate) can reset sockets
+// that are already in flight INSIDE THE HOST PROCESS — an API request, an
+// in-game download, a page load. The host installs a fail-loud
+// `uncaughtException` handler ("dsh: fatal uncaught exception" -> exit 1), so a
+// single transient ECONNRESET raised while a provider switch is in progress
+// used to take the whole desktop app down with it (observed 2026-10-06,
+// 16:47:53: `speed race: veee=48813 vs clash=45876 -> veee` followed by
+// `dsh: fatal uncaught exception: Client network socket disconnected before
+// secure TLS connection was established`).
+//
+// The guard therefore takes over the two process-level handlers ONLY for the
+// seconds a switch is risky, absorbs TRANSIENT network errors (logged as
+// warnings, nothing hidden) and replays every other error into the ORIGINAL
+// handlers, so real failures still fail loud and nothing else changes.
+
+const TRANSIENT_NET_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT',
+  'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'EAI_AGAIN',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'ERR_SOCKET_CONNECTION_TIMEOUT',
+])
+const TRANSIENT_NET_MESSAGES = [
+  'socket disconnected before secure TLS connection',
+  'network socket disconnected',
+  'socket hang up',
+  'premature close',
+  'other side closed',
+  'read ECONNRESET',
+  'write EPIPE',
+]
+
+function isTransientNetworkError(err) {
+  if (!err) return false
+  const codes = [err.code, err.errno, err.cause && err.cause.code]
+  for (const code of codes) {
+    if (code && TRANSIENT_NET_CODES.has(String(code))) return true
+  }
+  const msg = String(err.message || err)
+  for (const needle of TRANSIENT_NET_MESSAGES) {
+    if (msg.includes(needle)) return true
+  }
+  return false
+}
+
+function createSwitchGuard(log = (line) => console.error(line)) {
+  let armed = false
+  let timer = null
+  let savedExceptions = []
+  let savedRejections = []
+
+  // Restore the original handlers, then hand the payload to them: a non-network
+  // error must keep the host's fail-loud behaviour (log + exit 1).
+  function replay(handlers, payload) {
+    disarm()
+    if (!handlers.length) {
+      setTimeout(() => { throw payload }, 0)
+      return
+    }
+    for (const handler of handlers) {
+      try { handler(payload) } catch { /* a handler's own failure is not ours */ }
+    }
+  }
+
+  const onException = (err) => {
+    if (isTransientNetworkError(err)) {
+      try { log(`[dsh-vpn] absorbed a transient network error during the provider switch: ${err.code || err.message}`) } catch { /* noop */ }
+      return
+    }
+    replay(savedExceptions, err)
+  }
+  const onRejection = (reason) => {
+    if (isTransientNetworkError(reason)) {
+      try { log(`[dsh-vpn] absorbed a transient network rejection during the provider switch: ${reason.code || reason.message}`) } catch { /* noop */ }
+      return
+    }
+    replay(savedRejections, reason)
+  }
+
+  function arm(ms = 90000) {
+    if (!armed) {
+      armed = true
+      savedExceptions = process.listeners('uncaughtException')
+      savedRejections = process.listeners('unhandledRejection')
+      process.removeAllListeners('uncaughtException')
+      process.removeAllListeners('unhandledRejection')
+      process.on('uncaughtException', onException)
+      process.on('unhandledRejection', onRejection)
+    }
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(disarm, Math.max(1000, Number(ms) || 90000))
+    if (timer.unref) timer.unref()
+  }
+
+  function disarm() {
+    if (timer) { clearTimeout(timer); timer = null }
+    if (!armed) return
+    armed = false
+    // Take the slot back wholesale, then re-register in one defined order:
+    // handlers registered WHILE the guard held it stay (appended), and nothing
+    // is duplicated — removing only our own handler would leave the late ones
+    // in place and register them a second time.
+    const lateExceptions = process.listeners('uncaughtException').filter((h) => h !== onException)
+    const lateRejections = process.listeners('unhandledRejection').filter((h) => h !== onRejection)
+    process.removeAllListeners('uncaughtException')
+    process.removeAllListeners('unhandledRejection')
+    for (const handler of savedExceptions.concat(lateExceptions)) process.on('uncaughtException', handler)
+    for (const handler of savedRejections.concat(lateRejections)) process.on('unhandledRejection', handler)
+    savedExceptions = []
+    savedRejections = []
+  }
+
+  return { arm, disarm, isArmed: () => armed }
+}
+
+// Which tunnel keeps the slot. `healthy` is the raced candidate list SORTED
+// FASTEST-FIRST. The fastest wins, unless the provider already carrying traffic
+// is within `hysteresisPct` of it — switching re-points the whole host's proxy
+// env and resets in-flight connections, so a near-tie is not worth it.
+function pickProvider(healthy, currentProvider, hysteresisPct) {
+  const best = healthy[0]
+  const current = currentProvider ? healthy.find((h) => h.provider === currentProvider) : null
+  const pct = Number(hysteresisPct) || 0
+  if (!current || best.provider === current.provider || pct <= 0) {
+    return { picked: best, kept: false, gapPct: 0 }
+  }
+  const gapPct = ((best.kbps / current.kbps) - 1) * 100
+  if (best.kbps <= current.kbps * (1 + pct / 100)) return { picked: current, kept: true, gapPct }
+  return { picked: best, kept: false, gapPct }
+}
+
 // ── orchestrator: clash first, veee second ───────────────────────────────────
 
 function createManager(config = {}, deps = {}) {
@@ -233,8 +365,22 @@ function createManager(config = {}, deps = {}) {
     veeeSpeedTestUrl: String(config.veeeSpeedTestUrl || 'https://speed.cloudflare.com/__down?bytes=2000000'),
     veeeSpeedTestBytes: Number(config.veeeSpeedTestBytes) > 0 ? Number(config.veeeSpeedTestBytes) : 2000000,
     veeeSpeedTestTimeoutMs: Math.max(5000, Number(config.veeeSpeedTestTimeoutMs) || 20000),
+    // How long after an env re-point the switch guard keeps absorbing transient
+    // socket errors (default 90 s: the race, the re-point and the first requests
+    // through the new tunnel all fit inside it).
+    switchGuardMs: Math.max(1000, Number(config.switchGuardMs) || 90000),
+    // Keep the provider that is already carrying traffic unless the other
+    // tunnel is at least this much faster (%; 0 disables the hysteresis and
+    // always switches to the winner). Every switch re-points the proxy env and
+    // resets in-flight connections, so a near-tie is not worth the risk: at the
+    // default 10% the 2026-10-06 incident (veee 48813 vs clash 45876 = 6.4%)
+    // would not have switched at all.
+    switchHysteresisPct: Number(config.switchHysteresisPct) >= 0 ? Number(config.switchHysteresisPct) : 10,
   }
   const countConnections = deps.countConnections || countProxyConnections
+  // Absorbs transient socket errors raised while the proxy env is re-pointed
+  // (a provider switch), so a race-triggered switch cannot kill the host.
+  const switchGuard = deps.switchGuard || createSwitchGuard()
   const clashManager = createClashManager(config)
   const veeeManager = createVeeeManager(config)
   const state = {
@@ -251,6 +397,9 @@ function createManager(config = {}, deps = {}) {
   }
 
   function activate(provider, port, gatePassed = false) {
+    // Re-pointing the env is the risky instant: connections already in flight
+    // go through the old tunnel and can be reset under us.
+    switchGuard.arm(cfg.switchGuardMs)
     if (state.envPrior === null) state.envPrior = applyProxyEnv(port, cfg.noProxy)
     else applyProxyEnv(port, cfg.noProxy) // re-point the same env to the new port
     state.provider = provider
@@ -263,6 +412,8 @@ function createManager(config = {}, deps = {}) {
   }
 
   function deactivate() {
+    // Dropping the env is a re-point too (back to direct): same risk window.
+    switchGuard.arm(cfg.switchGuardMs)
     clearProxyEnv(state.envPrior)
     state.envPrior = null
     state.provider = null
@@ -313,11 +464,15 @@ function createManager(config = {}, deps = {}) {
       const healthy = raced.filter((r) => r.speedOk && r.kbps > 0)
       if (healthy.length) {
         healthy.sort((a, b) => b.kbps - a.kbps)
-        const best = healthy[0]
+        // Hysteresis: re-pointing the proxy env resets connections that are in
+        // flight (an API request, a download, a game session). A near-tie is
+        // not worth that, so the tunnel already carrying traffic keeps the slot
+        // unless the other one is clearly faster (switchHysteresisPct).
+        const { picked, kept, gapPct } = pickProvider(healthy, state.provider, cfg.switchHysteresisPct)
         try {
-          console.error(`[dsh-vpn] speed race: ${healthy.map((h) => `${h.provider}=${h.kbps}kbps`).join(' vs ')} -> ${best.provider}`)
+          console.error(`[dsh-vpn] speed race: ${healthy.map((h) => `${h.provider}=${h.kbps}kbps`).join(' vs ')} -> ${picked.provider}${kept ? ` (kept: the other tunnel is only ${gapPct.toFixed(1)}% faster, under the ${cfg.switchHysteresisPct}% switch threshold)` : ''}`)
         } catch { /* noop */ }
-        activate(best.provider, best.port, true)
+        activate(picked.provider, picked.port, true)
         return statusCore()
       }
       // Both measured stalls, but the tunnels are up: prefer the gate-validated
@@ -875,4 +1030,4 @@ function apply(ctx, config = {}) {
 
 // createManager/makeVpnTool/countProxyConnections are exported for standalone
 // testing; the loader only reads name/inject/apply and ignores extra exports.
-export { name, inject, apply, createManager, makeVpnTool, countProxyConnections }
+export { name, inject, apply, createManager, makeVpnTool, countProxyConnections, createSwitchGuard, isTransientNetworkError, pickProvider }

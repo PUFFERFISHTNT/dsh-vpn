@@ -135,6 +135,13 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
         # —— 全局 ——
         autoStart: false
         # idleTimeoutMs: 600000    # 可选：闲置自动停用（默认 0 = 关闭，AI 决定）
+        switchGuardMs: 90000       # 切换线路后守护窗口时长（默认 90s）：窗口内
+                                   # 因换线产生的瞬时网络错误（ECONNRESET / TLS
+                                   # 断连等）只记警告，不再让宿主进程致命退出；
+                                   # 非网络错误仍按原样 fail-loud
+        switchHysteresisPct: 10    # 测速险胜阈值（默认 10%）：两条线路速度差在此
+                                   # 之内就不切换，保留正在承载流量的那条
+                                   # （0 = 关闭，永远切给更快的）
 ```
 
 改动后重启 DSH Desktop。
