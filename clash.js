@@ -287,12 +287,13 @@ function streamRequest(connectTarget, method, requestPath, body, timeoutMs = 500
 // TLS CONNECT probe through the proxy port (same semantics as index.js).
 function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
   return new Promise((resolve) => {
+    let tunnel = null
     let done = false
     const finish = (ok) => {
       if (done) return
       done = true
       try { req.destroy() } catch { /* noop */ }
-      try { tunnel.destroy() } catch { /* noop */ }
+      try { if (tunnel) tunnel.destroy() } catch { /* noop */ }
       resolve(ok)
     }
     const req = http.request({
@@ -302,19 +303,26 @@ function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
       path: `${host}:${port}`,
       timeout: timeoutMs,
     })
-    let tunnel = null
     req.once('connect', (res, socket) => {
       if (!res || res.statusCode !== 200) {
         try { socket.destroy() } catch { /* noop */ }
         finish(false)
         return
       }
+      // The handed-over CONNECT socket has no other listener, and a reset that
+      // arrives while the TLS handshake runs would be an unhandled 'error'
+      // event — an uncaught exception that exits the whole host (crash
+      // 2026-10-04 / 2026-10-10). Guard it before tls.connect wraps it.
+      socket.on('error', () => { /* consumed by the tls layer below */ })
       tunnel = tls.connect({ socket, servername: host, timeout: timeoutMs }, () => finish(true))
-      tunnel.once('timeout', () => finish(false))
-      tunnel.once('error', () => finish(false))
+      tunnel.on('timeout', () => finish(false))
+      tunnel.on('error', () => finish(false))
     })
     req.once('timeout', () => finish(false))
-    req.once('error', () => finish(false))
+    // Permanent (never `once`): finish() destroys this request, and destroying a
+    // request whose only error listener was already consumed would surface as an
+    // unhandled 'error' event on the host.
+    req.on('error', () => finish(false))
     req.end()
   })
 }
@@ -790,6 +798,7 @@ function createClashManager(config = {}) {
 
 export {
   createClashManager,
+  tlsProbeViaProxy,
   streamRequest,
   defaultSocketPath,
   resolveCountryCode,

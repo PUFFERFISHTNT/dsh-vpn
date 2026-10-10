@@ -19,17 +19,25 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function tcpAlive(port, host = '127.0.0.1', timeoutMs = 600) {
   return new Promise((resolve) => {
+    let sock = null
     let done = false
     const finish = (ok) => {
       if (done) return
       done = true
-      sock.destroy()
+      try { if (sock) sock.destroy() } catch { /* noop */ }
       resolve(ok)
     }
-    const sock = net.connect({ host, port })
+    try {
+      sock = net.connect({ host, port })
+    } catch {
+      resolve(false)
+      return
+    }
     sock.setTimeout(timeoutMs, () => finish(false))
     sock.once('connect', () => finish(true))
-    sock.once('error', () => finish(false))
+    // Permanent, not `once`: destroy() on a half-open socket can emit one more
+    // error, and an unhandled 'error' event kills the DSH host process.
+    sock.on('error', () => finish(false))
   })
 }
 

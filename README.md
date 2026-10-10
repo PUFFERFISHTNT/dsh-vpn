@@ -139,6 +139,10 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
                                    # 因换线产生的瞬时网络错误（ECONNRESET / TLS
                                    # 断连等）只记警告，不再让宿主进程致命退出；
                                    # 非网络错误仍按原样 fail-loud
+        switchGuardWhileActive: true # 只要本插件还注入着代理环境变量就一直守护
+                                   # （默认 true）：换线之后旧隧道上的连接可能在
+                                   # 几分钟后才被重置，固定窗口覆盖不到；
+                                   # false = 只用上面的固定窗口（旧行为）
         switchHysteresisPct: 10    # 测速险胜阈值（默认 10%）：两条线路速度差在此
                                    # 之内就不切换，保留正在承载流量的那条
                                    # （0 = 关闭，永远切给更快的）
@@ -157,6 +161,49 @@ DSH 宿主平面插件：为 DSH 的所有 agent 模式提供统一 VPN 能力�
   已登录过一次**。
 - 若 Veee 更新改变了 Vue 组件结构（`changeStatus` 找不到），插件会回退尝试
   `.logo` 点击；两者都失败时报错，不会崩溃。
+
+## 为什么它不会再拖垮宿主进程（三次崩溃与修复）
+
+同一个症状出现过三次，每次都是宿主进程退出码 1、整个桌面应用消失：
+
+```text
+[dsh-vpn] speed race: veee=30152kbps vs clash=5481kbps -> veee
+dsh: fatal uncaught exception: Error: Client network socket disconnected
+before secure TLS connection was established        code: 'ECONNRESET'
+```
+
+根因不是「换线」本身，而是**插件自己的 socket 没有挂 error 监听**：一条连接在
+TLS 握手还没完成时被重置，`error` 事件无人接，Node 就把它升级成进程级未捕获异常；
+DSH 宿主装的是 fail-loud 处理器（打一行诊断后 `exit(1)`），于是应用直接没了。
+换线（核心重启、切节点、双通道测速竞争、env 重指）恰好是最容易重置在途连接的
+时刻，所以三次都发生在 `vpn ensure` 之后。
+
+修复分两层：
+
+1. **socket 卫生（根因）**：插件创建的每一个 socket / stream 都在「产生的那一刻」
+   挂上**永久** error 监听，且挂在任何可能失败或 `destroy()` 的动作之前——
+   CONNECT 隧道 socket、TLS tunnel（握手期就要挂，`speedTest` 过去只在
+   `secureConnect` 回调里挂，这正是 10-06 / 10-10 崩溃的落点）、`tlsProbeDirect`、
+   `tcpAlive`、HTTPS 响应流、子进程 stdout/stderr/stdin 管道。一律不用
+   `once('error')`：自己 `destroy()` 的 socket 可能在监听被消费后再报一次错。
+2. **切换守卫（纵深防御）**：宿主环境里别的组件（宿主自己的 API 连接、其他插件）
+   的 socket 也可能被换线重置。守卫在危险动作**开始前**就接管进程级处理：
+   吸收瞬时网络错误（打日志，不隐瞒），非网络错误照原样交回宿主 fail-loud；
+   并且在可用时占住 `setUncaughtExceptionCaptureCallback`——它会屏蔽所有
+   `uncaughtException` 监听器，因此**在守卫之后**才注册的 fail-loud 处理器
+   也无法抢先杀掉进程（旧的「抢监听槽位」做法做不到这一点，这正是 10-10 复发的
+   原因）。只要插件还注入着代理环境变量，守卫就持续有效（`switchGuardWhileActive`）。
+
+回归测试（`npm test`，全部在独立子进程里按宿主的 fail-loud 契约跑）：
+
+- `test/switch-guard.mjs` — 守卫分类/交接/阈值（18 项）
+- `test/no-crash.mjs` — 崩溃场景重放：双通道测速竞争、握手期断链/重置、
+  全部探测助手、非本插件 socket 被重置、守卫之后再装 fail-loud 处理器；
+  并带**反向对照**：同一场景在没有守卫时必须死（证明测试不是空转），
+  真实 bug（TypeError）必须照旧 fail-loud（证明没把宿主变成静默黑洞）
+- `test/real-env.check.mjs` — 手动，对**真实** Clash Verge / Veee 环境跑只读检查
+  （status / probe / speedtest / netcheck，不停线路、不切节点、不重指 env），
+  同样装在宿主的 fail-loud 契约下运行：真环境里若还有漏网的 socket 错误会当场暴露
 
 ## 验证
 

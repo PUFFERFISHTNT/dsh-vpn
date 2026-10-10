@@ -77,45 +77,66 @@ function decrypt(b64) {
 
 // ── network primitives ───────────────────────────────────────────────────────
 
+// ── socket safety rule (see the crash note above speedTest) ──────────────────
+// EVERY socket this module creates gets a PERMANENT 'error' listener the moment
+// it exists, and the listener is attached before anything can fail on it.
+// A socket that emits 'error' with no listener is an unhandled 'error' event —
+// an uncaught exception in the DSH host, which exits 1 and takes the desktop
+// app down with it. Never `once('error')` on a socket we destroy ourselves:
+// destroy() can emit one more error after the first was consumed.
+
 function tcpAlive(port, host = '127.0.0.1', timeoutMs = 600) {
   return new Promise((resolve) => {
+    let sock = null
     let done = false
     const finish = (ok) => {
       if (done) return
       done = true
-      sock.destroy()
+      try { if (sock) sock.destroy() } catch { /* noop */ }
       resolve(ok)
     }
-    const sock = net.connect({ host, port })
+    try {
+      sock = net.connect({ host, port })
+    } catch {
+      resolve(false)
+      return
+    }
     sock.setTimeout(timeoutMs, () => finish(false))
     sock.once('connect', () => finish(true))
-    sock.once('error', () => finish(false))
+    sock.on('error', () => finish(false))
   })
 }
 
 function tlsProbeDirect(host, port, timeoutMs = 6000) {
   return new Promise((resolve) => {
+    let sock = null
     let done = false
     const finish = (ok) => {
       if (done) return
       done = true
-      try { sock.destroy() } catch { /* noop */ }
+      try { if (sock) sock.destroy() } catch { /* noop */ }
       resolve(ok)
     }
-    const sock = tls.connect({ host, port, servername: host, timeout: timeoutMs }, () => finish(true))
-    sock.once('timeout', () => finish(false))
-    sock.once('error', () => finish(false))
+    try {
+      sock = tls.connect({ host, port, servername: host, timeout: timeoutMs }, () => finish(true))
+    } catch {
+      resolve(false)
+      return
+    }
+    sock.on('timeout', () => finish(false))
+    sock.on('error', () => finish(false))
   })
 }
 
 function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
   return new Promise((resolve) => {
+    let tunnel = null
     let done = false
     const finish = (ok) => {
       if (done) return
       done = true
       try { req.destroy() } catch { /* noop */ }
-      try { tunnel.destroy() } catch { /* noop */ }
+      try { if (tunnel) tunnel.destroy() } catch { /* noop */ }
       resolve(ok)
     }
     const req = http.request({
@@ -125,19 +146,25 @@ function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
       path: `${host}:${port}`,
       timeout: timeoutMs,
     })
-    let tunnel = null
     req.once('connect', (res, socket) => {
       if (!res || res.statusCode !== 200) {
         try { socket.destroy() } catch { /* noop */ }
         finish(false)
         return
       }
+      // The tunnel socket outlives the CONNECT request that carried it: nothing
+      // else listens on it, so guard it BEFORE tls.connect wraps it (crash
+      // 2026-10-04: ECONNRESET here was an uncaught exception).
+      socket.on('error', () => { /* consumed by the tls layer below */ })
       tunnel = tls.connect({ socket, servername: host, timeout: timeoutMs }, () => finish(true))
-      tunnel.once('timeout', () => finish(false))
-      tunnel.once('error', () => finish(false))
+      tunnel.on('timeout', () => finish(false))
+      tunnel.on('error', () => finish(false))
     })
     req.once('timeout', () => finish(false))
-    req.once('error', () => finish(false))
+    // Permanent (never `once`): finish() destroys this request, and destroying a
+    // request whose only error listener was already consumed would surface as an
+    // unhandled 'error' event on the host.
+    req.on('error', () => finish(false))
     req.end()
   })
 }
@@ -154,6 +181,22 @@ async function runProbe(port, timeouts = {}) {
 
 // Download N bytes through the HTTP proxy (CONNECT + TLS + GET) and report the
 // effective throughput. Returns { ok, bytes, ms, kbps }.
+//
+// THIS IS THE FUNCTION THE DUAL-CHANNEL SPEED RACE CALLS (ensureCore races
+// clash vs veee through it), and it is where the host used to die:
+//
+//   2026-10-06 16:47:53 and 2026-10-10 19:45:07, host log both times:
+//     [dsh-vpn] speed race: veee=30152kbps vs clash=5481kbps -> veee
+//     dsh: fatal uncaught exception: Error: Client network socket disconnected
+//     before secure TLS connection was established     code: 'ECONNRESET'
+//   -> host exits 1, the whole desktop app disappears.
+//
+// Why: the TLS tunnel only got an 'error' listener INSIDE the secureConnect
+// callback, so an error raised while the handshake was still running (exactly
+// what a provider switch does to in-flight connections) had no listener at all
+// — an unhandled 'error' event is an uncaught exception. The CONNECT socket was
+// unguarded too. Both are now attached synchronously, permanently, before
+// anything can fail or be destroyed. Keep it that way.
 function speedTest(proxyPort, url, { bytes = 2000000, timeoutMs = 12000 } = {}) {
   return new Promise((resolve) => {
     let u
@@ -174,11 +217,20 @@ function speedTest(proxyPort, url, { bytes = 2000000, timeoutMs = 12000 } = {}) 
     let done = false
     let received = 0
     let startedAt = 0
+    let hardTimer = null
+    const elapsed = () => (startedAt ? Date.now() - startedAt : 0)
+    const kbpsNow = () => {
+      const ms = elapsed()
+      return ms > 0 ? Math.round((received * 8) / ms) : 0
+    }
     const finish = (result) => {
       if (done) return
       done = true
-      try { connectReq && connectReq.destroy() } catch { /* noop */ }
-      try { tunnel && tunnel.destroy() } catch { /* noop */ }
+      if (hardTimer) { clearTimeout(hardTimer); hardTimer = null }
+      // Both sockets keep a permanent error listener, so destroying them here
+      // (even mid-handshake) can never raise an unhandled error.
+      try { if (connectReq) connectReq.destroy() } catch { /* noop */ }
+      try { if (tunnel) tunnel.destroy() } catch { /* noop */ }
       resolve(result)
     }
     connectReq = http.request({
@@ -194,27 +246,33 @@ function speedTest(proxyPort, url, { bytes = 2000000, timeoutMs = 12000 } = {}) 
         finish({ ok: false, bytes: 0, ms: 0, kbps: 0, error: `CONNECT ${res ? res.statusCode : 'no response'}` })
         return
       }
+      // Guard the handed-over CONNECT socket first: the request that carried it
+      // is done, so nothing else is listening on it any more.
+      socket.on('error', () => { /* the tunnel below reports the failure */ })
       tunnel = tls.connect({ socket, servername: host, timeout: timeoutMs }, () => {
         startedAt = Date.now()
         const pathPart = `${u.pathname}${u.search}`
         tunnel.write(`GET ${pathPart} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: dsh-vpn-speedtest/1.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n`)
         tunnel.on('data', (chunk) => { received += chunk.length })
         tunnel.on('end', () => {
-          const ms = Date.now() - startedAt
+          const ms = elapsed()
           finish({ ok: received > 0, bytes: received, ms, kbps: ms > 0 ? Math.round((received * 8) / ms) : 0 })
         })
-        tunnel.on('error', (err) => finish({ ok: received > 50000, bytes: received, ms: Date.now() - startedAt, kbps: Date.now() - startedAt > 0 ? Math.round((received * 8) / (Date.now() - startedAt)) : 0, error: err.message }))
       })
-      tunnel.once('timeout', () => finish({ ok: received > 0, bytes: received, ms: Date.now() - startedAt, kbps: startedAt && Date.now() - startedAt > 0 ? Math.round((received * 8) / (Date.now() - startedAt)) : 0, error: 'tunnel timeout', partial: true }))
+      // Attached synchronously, BEFORE the handshake can fail — a reset here is
+      // the crash this function used to cause.
+      tunnel.on('error', (err) => finish({ ok: received > 50000, bytes: received, ms: elapsed(), kbps: kbpsNow(), error: err.code || err.message }))
+      tunnel.on('timeout', () => finish({ ok: received > 0, bytes: received, ms: elapsed(), kbps: kbpsNow(), error: 'tunnel timeout', partial: true }))
     })
     connectReq.once('timeout', () => { connectReq.destroy(); finish({ ok: false, bytes: 0, ms: 0, kbps: 0, error: 'connect timeout' }) })
-    connectReq.once('error', (err) => finish({ ok: false, bytes: 0, ms: 0, kbps: 0, error: err.code || err.message }))
+    connectReq.on('error', (err) => finish({ ok: false, bytes: 0, ms: 0, kbps: 0, error: err.code || err.message }))
     connectReq.end()
     // hard cap so a hung tunnel can never block ensure() forever
-    setTimeout(() => {
-      const ms = startedAt ? Date.now() - startedAt : 0
+    hardTimer = setTimeout(() => {
+      const ms = elapsed()
       finish({ ok: received > 0, bytes: received, ms, kbps: ms > 0 ? Math.round((received * 8) / ms) : 0, error: 'hard timeout', partial: true })
     }, timeoutMs + 8000)
+    if (hardTimer.unref) hardTimer.unref()
   })
 }
 
@@ -317,6 +375,10 @@ function apiPost(base, pathname, body, { token, macId, timeoutMs = 15000 } = {})
           resolve({ code: -1, error: `bad api response from ${pathname}` })
         }
       })
+      // The response stream owns its socket: a reset that lands while the body
+      // is still streaming (a provider switch does exactly that) emits 'error'
+      // HERE, never on the request below.
+      res.on('error', (err) => resolve({ code: -1, error: `api response ${pathname}: ${err.code || err.message}` }))
     })
     req.on('timeout', () => { req.destroy(); resolve({ code: -1, error: `api timeout: ${pathname}` }) })
     req.on('error', (err) => resolve({ code: -1, error: `api error ${pathname}: ${err.code || err.message}` }))
@@ -383,6 +445,13 @@ function createHelperClient(exe, cwd) {
     child.stderr.on('data', (chunk) => {
       try { console.error(`[dsh-vpn] helper stderr:`, String(chunk).slice(0, 300)) } catch { /* noop */ }
     })
+    // The pipes are sockets too: a helper that dies mid-command closes them
+    // under us, and an unhandled 'error' on the stream is the same uncaught
+    // exception that used to take the host down. Swallow: exit/spawn handlers
+    // below already fail the pending commands properly.
+    child.stdout.on('error', () => { /* handled by exit/error below */ })
+    child.stderr.on('error', () => { /* handled by exit/error below */ })
+    child.stdin.on('error', () => { /* a write to a dead helper reports via the catch below */ })
     child.on('exit', () => {
       closed = true
       const entries = [...pending.entries()]
@@ -991,4 +1060,4 @@ function createVeeeManager(config = {}) {
   }
 }
 
-export { createVeeeManager, createHelperClient, encrypt, decrypt, speedTest, readVeeeSession, isProcessRunning, tcpAlive, runProbe }
+export { createVeeeManager, createHelperClient, encrypt, decrypt, speedTest, readVeeeSession, isProcessRunning, tcpAlive, runProbe, tlsProbeViaProxy, tlsProbeDirect }

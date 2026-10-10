@@ -1,11 +1,13 @@
 {
   "name": "dsh-vpn",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "node test/switch-guard.mjs"
+    "test": "node test/switch-guard.mjs && node test/no-crash.mjs",
+    "test:guard": "node test/switch-guard.mjs",
+    "test:crash": "node test/no-crash.mjs"
   },
   "exports": {
     ".": "./index.js",

@@ -101,12 +101,13 @@ const SLEEP = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
   return new Promise((resolve) => {
+    let tunnel = null
     let done = false
     const finish = (ok) => {
       if (done) return
       done = true
       try { req.destroy() } catch { /* noop */ }
-      try { tunnel.destroy() } catch { /* noop */ }
+      try { if (tunnel) tunnel.destroy() } catch { /* noop */ }
       resolve(ok)
     }
     const req = http.request({
@@ -116,7 +117,6 @@ function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
       path: `${host}:${port}`,
       timeout: timeoutMs,
     })
-    let tunnel = null
     req.once('connect', (res, socket) => {
       if (!res || res.statusCode !== 200) {
         try { socket.destroy() } catch { /* noop */ }
@@ -129,11 +129,14 @@ function tlsProbeViaProxy(proxyPort, host, port, timeoutMs = 9000) {
       // (crash 2026-10-04: ECONNRESET on TLSSocket.onConnectEnd). Swallow it.
       socket.on('error', () => { /* consumed by the tls layer below */ })
       tunnel = tls.connect({ socket, servername: host, timeout: timeoutMs }, () => finish(true))
-      tunnel.once('timeout', () => finish(false))
-      tunnel.once('error', () => finish(false))
+      tunnel.on('timeout', () => finish(false))
+      tunnel.on('error', () => finish(false))
     })
     req.once('timeout', () => finish(false))
-    req.once('error', () => finish(false))
+    // Permanent (never `once`): finish() destroys this request, and destroying a
+    // request whose only error listener was already consumed would surface as an
+    // unhandled 'error' event on the host.
+    req.on('error', () => finish(false))
     req.end()
   })
 }
@@ -164,6 +167,11 @@ function countProxyConnections(port) {
     }
     child.stdout?.on('data', (chunk) => { out += String(chunk) })
     child.stderr?.on('data', () => { /* ignore */ })
+    // A helper we kill mid-read closes these pipes: an unhandled 'error' on the
+    // stream would be the same class of uncaught exception as an unguarded socket.
+    child.stdout?.on('error', () => { /* the close handler below settles */ })
+    child.stderr?.on('error', () => { /* ignore */ })
+    child.stdin?.on('error', () => { /* netstat/lsof take no input */ })
     child.on('error', () => finish(null))
     child.on('close', () => {
       if (settled) return
@@ -267,39 +275,76 @@ function isTransientNetworkError(err) {
 
 function createSwitchGuard(log = (line) => console.error(line)) {
   let armed = false
+  let held = false
+  let lastMs = 90000
   let timer = null
   let savedExceptions = []
   let savedRejections = []
-
-  // Restore the original handlers, then hand the payload to them: a non-network
-  // error must keep the host's fail-loud behaviour (log + exit 1).
-  function replay(handlers, payload) {
-    disarm()
-    if (!handlers.length) {
-      setTimeout(() => { throw payload }, 0)
-      return
-    }
-    for (const handler of handlers) {
-      try { handler(payload) } catch { /* a handler's own failure is not ours */ }
-    }
-  }
+  let captureOwned = false
 
   const onException = (err) => {
     if (isTransientNetworkError(err)) {
       try { log(`[dsh-vpn] absorbed a transient network error during the provider switch: ${err.code || err.message}`) } catch { /* noop */ }
       return
     }
-    replay(savedExceptions, err)
+    replay(savedExceptions, 'uncaughtException', err)
   }
   const onRejection = (reason) => {
     if (isTransientNetworkError(reason)) {
       try { log(`[dsh-vpn] absorbed a transient network rejection during the provider switch: ${reason.code || reason.message}`) } catch { /* noop */ }
       return
     }
-    replay(savedRejections, reason)
+    replay(savedRejections, 'unhandledRejection', reason)
+  }
+
+  // The capture callback, when it is free, outranks EVERY 'uncaughtException'
+  // listener — including one installed AFTER arm(), which a listener-slot
+  // takeover alone cannot outrank (the loader installs its fail-loud handler
+  // per assembly, other plugins install their own). While a capture callback is
+  // set, Node skips emitting the 'uncaughtException' event altogether, so the
+  // slot stays ours for the whole risky window. Verified on Node 24: only
+  // uncaughtExceptionMonitor + the capture callback fire.
+  function takeCapture() {
+    if (captureOwned) return
+    try {
+      if (typeof process.setUncaughtExceptionCaptureCallback !== 'function') return
+      if (typeof process.hasUncaughtExceptionCaptureCallback === 'function' && process.hasUncaughtExceptionCaptureCallback()) return // someone else owns it — leave it
+      process.setUncaughtExceptionCaptureCallback(onException)
+      captureOwned = true
+    } catch {
+      captureOwned = false
+    }
+  }
+
+  function releaseCapture() {
+    if (!captureOwned) return
+    captureOwned = false
+    try { process.setUncaughtExceptionCaptureCallback(null) } catch { /* noop */ }
+  }
+
+  // Restore the original handlers, then hand the payload to them: a non-network
+  // error must keep the host's fail-loud behaviour (log + exit 1). Handlers
+  // registered while the guard held the slot are replayed too, so nothing that
+  // was installed during the window is silently dropped.
+  function replay(handlers, kind, payload) {
+    releaseCapture()
+    disarm()
+    const registered = process.listeners(kind).filter((h) => h !== onException && h !== onRejection)
+    const all = []
+    for (const handler of [...handlers, ...registered]) {
+      if (handler && !all.includes(handler)) all.push(handler)
+    }
+    if (!all.length) {
+      setTimeout(() => { throw payload }, 0)
+      return
+    }
+    for (const handler of all) {
+      try { handler(payload) } catch { /* a handler's own failure is not ours */ }
+    }
   }
 
   function arm(ms = 90000) {
+    lastMs = Math.max(1000, Number(ms) || lastMs)
     if (!armed) {
       armed = true
       savedExceptions = process.listeners('uncaughtException')
@@ -308,14 +353,35 @@ function createSwitchGuard(log = (line) => console.error(line)) {
       process.removeAllListeners('unhandledRejection')
       process.on('uncaughtException', onException)
       process.on('unhandledRejection', onRejection)
+      takeCapture()
     }
     if (timer) clearTimeout(timer)
-    timer = setTimeout(disarm, Math.max(1000, Number(ms) || 90000))
+    timer = setTimeout(() => { if (!held) disarm() }, lastMs)
     if (timer.unref) timer.unref()
+  }
+
+  // Keep the guard engaged for as long as this plugin is mutating the host's
+  // network path (the proxy env is injected): connections that were established
+  // through the previous tunnel can be reset long after any fixed window would
+  // have closed — a core teardown, a node change or an idle timeout all land
+  // minutes later, and a window that has already expired cannot absorb them.
+  // This is why the 2026-10-06 window guard did not stop the 2026-10-10 crash.
+  function hold() {
+    held = true
+    if (!armed) arm(lastMs)
+  }
+
+  // The env is gone: the risk is now only the tail (in-flight connections
+  // failing over), so restart the configured window and let it close on its own.
+  function release() {
+    held = false
+    if (armed) arm(lastMs)
   }
 
   function disarm() {
     if (timer) { clearTimeout(timer); timer = null }
+    releaseCapture()
+    held = false
     if (!armed) return
     armed = false
     // Take the slot back wholesale, then re-register in one defined order:
@@ -332,7 +398,7 @@ function createSwitchGuard(log = (line) => console.error(line)) {
     savedRejections = []
   }
 
-  return { arm, disarm, isArmed: () => armed }
+  return { arm, disarm, hold, release, isArmed: () => armed, isHeld: () => held, ownsCapture: () => captureOwned }
 }
 
 // Which tunnel keeps the slot. `healthy` is the raced candidate list SORTED
@@ -369,6 +435,13 @@ function createManager(config = {}, deps = {}) {
     // socket errors (default 90 s: the race, the re-point and the first requests
     // through the new tunnel all fit inside it).
     switchGuardMs: Math.max(1000, Number(config.switchGuardMs) || 90000),
+    // While this plugin keeps the host's proxy env injected, a connection can be
+    // reset at ANY moment (the old tunnel's core is torn down, a node changes,
+    // an idle connection dies) — not just inside the fixed window above. With
+    // this on (default) the guard stays engaged until the env is dropped, which
+    // is what makes "a provider switch cannot kill the host" hold in practice.
+    // Set false for the old window-only behaviour.
+    switchGuardWhileActive: config.switchGuardWhileActive !== false,
     // Keep the provider that is already carrying traffic unless the other
     // tunnel is at least this much faster (%; 0 disables the hysteresis and
     // always switches to the winner). Every switch re-points the proxy env and
@@ -400,6 +473,7 @@ function createManager(config = {}, deps = {}) {
     // Re-pointing the env is the risky instant: connections already in flight
     // go through the old tunnel and can be reset under us.
     switchGuard.arm(cfg.switchGuardMs)
+    if (cfg.switchGuardWhileActive) switchGuard.hold()
     if (state.envPrior === null) state.envPrior = applyProxyEnv(port, cfg.noProxy)
     else applyProxyEnv(port, cfg.noProxy) // re-point the same env to the new port
     state.provider = provider
@@ -414,6 +488,7 @@ function createManager(config = {}, deps = {}) {
   function deactivate() {
     // Dropping the env is a re-point too (back to direct): same risk window.
     switchGuard.arm(cfg.switchGuardMs)
+    switchGuard.release()
     clearProxyEnv(state.envPrior)
     state.envPrior = null
     state.provider = null
@@ -426,6 +501,12 @@ function createManager(config = {}, deps = {}) {
   async function ensureCore() {
     // Dual-channel race: bring up Clash and Veee together, measure both
     // through the same speed-test URL, and keep the faster tunnel.
+    //
+    // The guard goes up HERE, before any provider work: bringing up / restarting
+    // a core and switching nodes resets connections that are already in flight,
+    // and that happens before activate() ever re-points the env. (The crash of
+    // 2026-10-10 landed in exactly this phase.)
+    switchGuard.arm(cfg.switchGuardMs)
     const [c, v] = await Promise.all([
       clashManager.ensure().catch((err) => ({ proxyActive: false, lastError: err.message })),
       cfg.veeeEnabled
@@ -552,6 +633,9 @@ function createManager(config = {}, deps = {}) {
   async function ensure() {
     if (state.busy) return state.busy
     state.busy = (async () => {
+      // Up before anything touches the network: statusCore probes, the provider
+      // bring-up and the speed race all create/destroy connections.
+      switchGuard.arm(cfg.switchGuardMs)
       const current = await statusCore()
       // Only a verified clash tunnel or a gate-validated veee tunnel
       // short-circuits — the AI decides VPN state; nothing auto-stops.
@@ -570,6 +654,8 @@ function createManager(config = {}, deps = {}) {
     if (state.busy) return state.busy
     state.busy = (async () => {
       state.manualStop = false
+      // Stopping the current providers resets every connection riding on them.
+      switchGuard.arm(cfg.switchGuardMs)
       await clashManager.stop()
       await veeeManager.stop()
       deactivate()
@@ -587,6 +673,7 @@ function createManager(config = {}, deps = {}) {
     while (state.busy) await SLEEP(300)
     state.busy = (async () => {
       state.manualStop = true
+      switchGuard.arm(cfg.switchGuardMs)
       if (state.provider === 'clash') await clashManager.stop()
       else if (state.provider === 'veee') await veeeManager.stop()
       deactivate()
@@ -662,6 +749,13 @@ function createManager(config = {}, deps = {}) {
   function tick() {
     const own = (async () => {
       if (state.busy) return
+      // Keep the guard aligned with reality: held for as long as the injected
+      // env is ours, released (with the tail window) once it is gone.
+      if (state.envPrior !== null) {
+        if (cfg.switchGuardWhileActive) switchGuard.hold()
+      } else if (switchGuard.isHeld()) {
+        switchGuard.release()
+      }
       const port = state.activePort
       if (!port) return
       const alive = await tcpAlive(port, '127.0.0.1', 800)
@@ -699,6 +793,8 @@ function createManager(config = {}, deps = {}) {
     clashManager.dispose()
     veeeManager.dispose()
     deactivate()
+    // Plugin unloading: hand the host back its own fail-loud handlers.
+    switchGuard.disarm()
     state.busy = null
   }
 
@@ -1030,4 +1126,4 @@ function apply(ctx, config = {}) {
 
 // createManager/makeVpnTool/countProxyConnections are exported for standalone
 // testing; the loader only reads name/inject/apply and ignores extra exports.
-export { name, inject, apply, createManager, makeVpnTool, countProxyConnections, createSwitchGuard, isTransientNetworkError, pickProvider }
+export { name, inject, apply, createManager, makeVpnTool, countProxyConnections, createSwitchGuard, isTransientNetworkError, pickProvider, tlsProbeViaProxy }
