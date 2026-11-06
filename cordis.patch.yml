@@ -1,6 +1,7 @@
 # dsh-vpn bundle patch layer.
 # Installs the host-plane VPN/proxy manager for every agent mode:
-# Clash Verge (macOS + Windows) first, Veee VPN (cross-platform: Windows auto core, macOS GUI/CDP) second.
+# 2026-11-06 23:47 主人定：Veee 优先（挑快线），Veee 不行才回 Clash Verge；
+# providerPreference 可改回 'clash'，'fastest' 恢复原来的双通道赛速。
 # AI 全权决定 VPN 状态：无闲置自动关闭；按需 vpn select 切换节点。
 
 - insert:
@@ -32,5 +33,6 @@
         # veeeAccount: ''          # 可选：GUI 未登录时自动登录（填入你的 Veee 账号）
         # veeePassword: ''         # 可选
         # —— 全局 ——
+        providerPreference: 'veee' # veee（默认，主人 2026-11-06 定）| clash | fastest（双通道赛速）
         autoStart: false           # 插件激活时自动 ensure
         # idleTimeoutMs: 600000    # 可选：闲置自动停用（默认 0 = 关闭，VPN 状态由 AI 决定）

@@ -427,6 +427,11 @@ function createManager(config = {}, deps = {}) {
     idleTimeoutMs: Math.max(0, Number(config.idleTimeoutMs) || 0),
     monitorIntervalMs: Math.max(5000, Number(config.monitorIntervalMs) || 15000),
     veeeEnabled: config.veeeEnabled !== false,
+    // Which tunnel leads. Owner's standing rule (2026-11-06 23:47): Veee first,
+    // pick its fastest line; only fall back to Clash when Veee cannot carry
+    // traffic. 'clash' flips the old order, 'fastest' restores the dual-channel
+    // speed race (bring both up, keep whichever measures faster).
+    providerPreference: ['veee', 'clash', 'fastest'].includes(config.providerPreference) ? config.providerPreference : 'veee',
     veeeMinSpeedKbps: Number(config.veeeMinSpeedKbps) >= 0 ? Number(config.veeeMinSpeedKbps) : 2048,
     veeeSpeedTestUrl: String(config.veeeSpeedTestUrl || 'https://speed.cloudflare.com/__down?bytes=2000000'),
     veeeSpeedTestBytes: Number(config.veeeSpeedTestBytes) > 0 ? Number(config.veeeSpeedTestBytes) : 2000000,
@@ -507,6 +512,38 @@ function createManager(config = {}, deps = {}) {
     // and that happens before activate() ever re-points the env. (The crash of
     // 2026-10-10 landed in exactly this phase.)
     switchGuard.arm(cfg.switchGuardMs)
+
+    // Preferred provider first (owner's standing rule: Veee → Clash fallback).
+    // No race here: bring the preferred tunnel up, verify it carries traffic,
+    // and only then try the other one.
+    if (cfg.providerPreference !== 'fastest') {
+      const order = cfg.providerPreference === 'clash' ? ['clash', 'veee'] : ['veee', 'clash']
+      for (const name of order) {
+        if (name === 'veee' && !cfg.veeeEnabled) continue
+        let res
+        try {
+          res = name === 'clash' ? await clashManager.ensure() : await veeeManager.ensure()
+        } catch (err) {
+          res = { proxyActive: false, lastError: err.message }
+        }
+        if (!res || !res.proxyActive || !res.port) {
+          if (res && res.lastError) state.lastError = res.lastError
+          continue
+        }
+        const ok = await tlsProbeViaProxy(res.port, 'www.gstatic.com', 443, 6000)
+        if (!ok) {
+          state.lastError = `${name} tunnel did not carry traffic`
+          continue
+        }
+        try {
+          console.error(`[dsh-vpn] preferred provider ${name} up on ${res.port} (preference=${cfg.providerPreference})`)
+        } catch { /* noop */ }
+        activate(name, res.port, true)
+        return statusCore()
+      }
+      return statusCore()
+    }
+
     const [c, v] = await Promise.all([
       clashManager.ensure().catch((err) => ({ proxyActive: false, lastError: err.message })),
       cfg.veeeEnabled
@@ -578,8 +615,14 @@ function createManager(config = {}, deps = {}) {
     // env injected, so `vpn status` / `ensure` never leave a working proxy
     // uninjected. An explicit `stop` suppresses this until the next ensure.
     if (!state.provider && !state.manualStop) {
-      if (c.proxyActive && c.port) activate('clash', c.port, true) // adopted; clash verified the tunnel itself
-      else if (cfg.veeeEnabled && v.proxyActive && v.port) activate('veee', v.port, false) // adopted without a speed-gate check
+      const preferVeee = cfg.providerPreference === 'veee'
+      if (preferVeee && cfg.veeeEnabled && v.proxyActive && v.port) {
+        activate('veee', v.port, false) // adopted (veee verifies its own tunnel)
+      } else if (c.proxyActive && c.port) {
+        activate('clash', c.port, true) // adopted; clash verified the tunnel itself
+      } else if (cfg.veeeEnabled && v.proxyActive && v.port) {
+        activate('veee', v.port, false) // adopted without a speed-gate check
+      }
       if (state.activePort) {
         alive = await tcpAlive(state.activePort, '127.0.0.1', 600)
         state.portAlive = alive
@@ -614,6 +657,7 @@ function createManager(config = {}, deps = {}) {
       line: state.provider === 'clash' ? c.node : (state.provider === 'veee' ? v.line : ''),
       config: {
         autoStart: config.autoStart === true,
+        providerPreference: cfg.providerPreference,
         idleTimeoutMs: cfg.idleTimeoutMs,
         veeeMinSpeedKbps: cfg.veeeMinSpeedKbps,
         veeeSpeedTestUrl: cfg.veeeSpeedTestUrl,
